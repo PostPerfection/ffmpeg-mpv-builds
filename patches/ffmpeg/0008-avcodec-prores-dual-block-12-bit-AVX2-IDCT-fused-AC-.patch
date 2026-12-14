@@ -1,0 +1,1892 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Sun, 13 Dec 2026 22:25:52 +0000
+Subject: [PATCH 08/14] avcodec/prores: dual-block 12-bit AVX2 IDCT, fused AC
+ LUTs, and BMI2 dual-stream AC decoder
+
+Accelerate 10-bit and 12-bit ProRes decoding with 100% bit-exact output:
+- Factorize 10-bit AVX2 IDCT10_EVEN_YMM (16 -> 8 pmaddwd per pass).
+- Add dual-block 12-bit AVX2 pmaddwd IDCT (ff_prores_idct_put2_12_avx2) with
+  high-16 weight fixup, in-register 256-bit TRANSPOSE8x8W, and pblendvb
+  DC-only row shortcut.
+- Replace slow GetBitContext AC/DC entropy loops with L1-resident 8-bit run
+  and 10-bit fused level+sign LUTs, branchless escape q-LUTs, 40-bit refill,
+  and shared precomputed scatter LUTs.
+- Add runtime-dispatched zero-spill BMI2 NASM dual-stream interleaved AC
+  kernels (ff_prores_decode_ac_dual{5,4}_avx2_bmi2) paired across adjacent
+  luma slices and U/V chroma planes to hide serial LUT-load latency.
+
+Verified 8/8 rawvideo SHA-256 and FNV-64 bit-exact parity across 1080p/4K/8K
+ProRes 422 HQ and 8K ProRes 4444 under both -cpuflags all and -avx-avx2.
+
+(cherry picked from commit 0715a74f69d8885ef6ddce28d27311f8a08fc011)
+---
+ libavcodec/proresdec.c          | 890 +++++++++++++++++++++++++-------
+ libavcodec/proresdsp.h          |  26 +
+ libavcodec/x86/proresdsp.asm    | 721 ++++++++++++++++++++++++--
+ libavcodec/x86/proresdsp_init.c |  10 +
+ 4 files changed, 1437 insertions(+), 210 deletions(-)
+
+diff --git a/libavcodec/proresdec.c b/libavcodec/proresdec.c
+index b0215af82b..57feca56bb 100644
+--- a/libavcodec/proresdec.c
++++ b/libavcodec/proresdec.c
+@@ -31,6 +31,7 @@
+ #include "libavutil/internal.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/mem_internal.h"
++#include "libavutil/thread.h"
+ 
+ #include "avcodec.h"
+ #include "codec_internal.h"
+@@ -131,6 +132,9 @@ static void unpack_alpha_12(GetBitContext *gb, uint16_t *dst, int num_coeffs,
+     }
+ }
+ 
++static AVOnce prores_lut_once = AV_ONCE_INIT;
++static av_cold void prores_init_luts(void);
++
+ static av_cold int decode_init(AVCodecContext *avctx)
+ {
+     ProresContext *ctx = avctx->priv_data;
+@@ -172,6 +176,7 @@ static av_cold int decode_init(AVCodecContext *avctx)
+ 
+     ff_blockdsp_init(&ctx->bdsp);
+     ff_proresdsp_init(&ctx->prodsp, avctx->bits_per_raw_sample);
++    ff_thread_once(&prores_lut_once, prores_init_luts);
+ 
+     ff_permute_scantable(ctx->progressive_scan, ff_prores_progressive_scan,
+                          ctx->prodsp.idct_permutation);
+@@ -421,93 +426,45 @@ static int decode_picture_header(AVCodecContext *avctx, const uint8_t *buf, cons
+     return pic_data_size;
+ }
+ 
+-#define DECODE_CODEWORD(val, codebook, gb)                              \
+-    do {                                                                \
+-        unsigned int rice_order, exp_order, switch_bits;                \
+-        unsigned int q, buf, bits;                                      \
+-                                                                        \
+-        buf = show_bits(gb, 32); /* We really need 32 bits */           \
+-                                                                        \
+-        /* number of bits to switch between rice and exp golomb */      \
+-        switch_bits =  codebook & 3;                                    \
+-        rice_order  =  codebook >> 5;                                   \
+-        exp_order   = (codebook >> 2) & 7;                              \
+-                                                                        \
+-        q = 31 - av_log2(buf);                                          \
+-                                                                        \
+-        if (q > switch_bits) { /* exp golomb */                         \
+-            bits = exp_order - switch_bits + (q<<1);                    \
+-            if (bits > 31)                                              \
+-                return AVERROR_INVALIDDATA;                             \
+-            val = (buf >> (32 - bits)) - (1 << exp_order) +             \
+-                ((switch_bits + 1) << rice_order);                      \
+-            skip_bits(gb, bits);                                        \
+-        } else if (rice_order) {                                        \
+-            bits = q + 1 + rice_order;                                  \
+-            val = (q << rice_order) +                                   \
+-                ((buf >> (32 - bits)) & ((1u << rice_order) - 1));      \
+-            skip_bits(gb, bits);                                        \
+-        } else {                                                        \
+-            val = q;                                                    \
+-            skip_bits(gb, q + 1);                                       \
+-        }                                                               \
+-    } while (0)
+-
+ #define TOSIGNED(x) (((x) >> 1) ^ (-((x) & 1)))
+ 
+ #define FIRST_DC_CB 0xB8
+ 
+-static const uint8_t dc_codebook[7] = { 0x04, 0x28, 0x28, 0x4D, 0x4D, 0x70, 0x70};
+-
+-static av_always_inline int decode_dc_coeffs(GetBitContext *gb, int16_t *out,
+-                                              int blocks_per_slice)
+-{
+-    int16_t prev_dc;
+-    int code, i, sign;
+-
+-    DECODE_CODEWORD(code, FIRST_DC_CB, gb);
+-    prev_dc = TOSIGNED(code);
+-    out[0] = prev_dc;
+-
+-    out += 64; // dc coeff for the next block
++/* Unique DC codebooks: dc_codebook[7] = { 0x04, 0x28, 0x28, 0x4D, 0x4D, 0x70, 0x70 } */
++static const uint8_t dc_cb_code[4]   = { 0x04, 0x28, 0x4D, 0x70 };
++static const uint8_t dc_to_cb_idx[7] = { 0, 1, 1, 2, 2, 3, 3 };
+ 
+-    code = 5;
+-    sign = 0;
+-    for (i = 1; i < blocks_per_slice; i++, out += 64) {
+-        DECODE_CODEWORD(code, dc_codebook[FFMIN(code, 6U)], gb);
+-        if(code) sign ^= -(code & 1);
+-        else     sign  = 0;
+-        prev_dc += (((code + 1) >> 1) ^ sign) - sign;
+-        out[0] = prev_dc;
+-    }
+-    return 0;
+-}
+-
+-// adaptive codebook switching lut according to previous run/level values
+-static const uint8_t run_to_cb[16] = { 0x06, 0x06, 0x05, 0x05, 0x04, 0x29, 0x29, 0x29, 0x29, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x4C };
+-static const uint8_t lev_to_cb[10] = { 0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28, 0x28, 0x4C };
+-
+-static av_always_inline int prores_read_codeword(uint64_t *pbitbuf, unsigned *pvalid,
+-                                                 const uint8_t **pptr, const uint8_t *buf_end,
+-                                                 unsigned int codebook,
+-                                                 unsigned int *val_out, unsigned int *bits_out)
++/* Unique AC codebooks for adaptive run/level switching:
++ * run_to_cb[16] = { 0x06, 0x06, 0x05, 0x05, 0x04, 0x29, 0x29, 0x29, 0x29, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x4C }
++ * lev_to_cb[10] = { 0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28, 0x28, 0x4C }
++ */
++static const uint8_t ac_cb_code[7]    = { 0x04, 0x05, 0x06, 0x0A, 0x28, 0x29, 0x4C };
++static const uint8_t run_to_cb_idx[16] = { 2, 2, 1, 1, 0, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 6 };
++static const uint8_t lev_to_cb_idx[10] = { 0, 3, 1, 2, 0, 4, 4, 4, 4, 6 };
++
++/* L1-resident lookup tables (~18 KB active working set):
++ * - prores_ac_run_lut[cb][byte]:  bits[3:0] | next_cb[7:4] | (run + 1)[15:8] (0 -> q-lut)
++ * - prores_ac_lev_lut[cb][10bit]: (bits+1)[3:0] | next_cb[7:4] | (int8_t)signed_level[15:8] (0 -> q-lut)
++ * - prores_dc_lut[cb][byte]:      bits[3:0] | next_cb[7:4] | code[15:8]      (0 -> slow)
++ * - prores_run_q_lut[cb][idx]:    bits[7:0] | (int8_t)bias[15:8], indexed by av_log2(hi32)
++ * - prores_lev_q_lut[cb][idx]:    bits[7:0] | (int8_t)(bias+1)[15:8], indexed by av_log2(hi32)
++ */
++static uint16_t prores_ac_run_lut[7][256];
++static uint16_t prores_ac_lev_lut[7][1024];
++static uint16_t prores_dc_lut[4][256];
++static uint16_t prores_run_q_lut[7][32];
++static uint16_t prores_lev_q_lut[7][32];
++static uint16_t prores_scatter5[2][2][2048];
++static uint16_t prores_scatter4[2][2][1024];
++
++static av_always_inline int prores_decode_cw_slow(uint32_t buf, unsigned int codebook,
++                                                  unsigned int *val_out, unsigned int *bits_out)
+ {
+-    uint64_t bitbuf = *pbitbuf;
+-    unsigned int valid = *pvalid;
+-    unsigned int rice_order, exp_order, switch_bits;
+-    unsigned int q, buf, bits, val;
+-
+-    if (valid < 32 && *pptr < buf_end) {
+-        bitbuf  |= (uint64_t)AV_RB32(*pptr) << (32 - valid);
+-        *pptr   += 4;
+-        valid   += 32;
+-    }
+-
+-    buf         = (uint32_t)(bitbuf >> 32);
+-    switch_bits = codebook & 3;
+-    rice_order  = codebook >> 5;
+-    exp_order   = (codebook >> 2) & 7;
+-    q           = 31 - av_log2(buf);
++    unsigned int switch_bits =  codebook & 3;
++    unsigned int rice_order  =  codebook >> 5;
++    unsigned int exp_order   = (codebook >> 2) & 7;
++    unsigned int q           = 31 - av_log2(buf);
++    unsigned int bits, val;
+ 
+     if (q > switch_bits) {
+         bits = exp_order - switch_bits + (q << 1);
+@@ -524,112 +481,464 @@ static av_always_inline int prores_read_codeword(uint64_t *pbitbuf, unsigned *pv
+         val  = q;
+     }
+ 
+-    *pbitbuf  = bitbuf << bits;
+-    *pvalid   = valid > bits ? valid - bits : 0;
+     *val_out  = val;
+     *bits_out = bits;
+     return 0;
+ }
+ 
+-static av_always_inline int decode_ac_coeffs(AVCodecContext *avctx, GetBitContext *gb,
+-                                             int16_t *out, int blocks_per_slice)
++static av_cold void prores_init_luts(void)
++{
++    unsigned c, b, idx;
++
++    for (c = 0; c < 7; c++) {
++        unsigned cb          = ac_cb_code[c];
++        unsigned switch_bits = cb & 3;
++        unsigned rice_order  = cb >> 5;
++        unsigned exp_order   = (cb >> 2) & 7;
++
++        for (b = 0; b < 256; b++) {
++            unsigned val, bits;
++            prores_ac_run_lut[c][b] = 0;
++            if (!b)
++                continue;
++            if (prores_decode_cw_slow((uint32_t)b << 24, cb, &val, &bits) < 0)
++                continue;
++            if (bits <= 8) {
++                unsigned next_run_cb = run_to_cb_idx[FFMIN(val, 15U)];
++                prores_ac_run_lut[c][b] =
++                    (uint16_t)(bits | (next_run_cb << 4) | ((val + 1) << 8));
++            }
++        }
++
++        for (b = 0; b < 1024; b++) {
++            unsigned val, bits;
++            prores_ac_lev_lut[c][b] = 0;
++            if (!b)
++                continue;
++            if (prores_decode_cw_slow((uint32_t)b << 22, cb, &val, &bits) < 0)
++                continue;
++            if (bits <= 9) {
++                unsigned lev = val + 1;
++                int sign_bit = (b >> (9 - bits)) & 1;
++                int8_t slev  = (int8_t)(sign_bit ? -(int)lev : (int)lev);
++                unsigned next_lev_cb = lev_to_cb_idx[FFMIN(lev, 9U)];
++                prores_ac_lev_lut[c][b] =
++                    (uint16_t)((bits + 1) | (next_lev_cb << 4) | ((uint16_t)(uint8_t)slev << 8));
++            }
++        }
++
++        for (idx = 0; idx < 32; idx++) {
++            unsigned q = 31 - idx;
++            unsigned bits;
++            int bias;
++
++            if (q > switch_bits) {
++                bits = exp_order - switch_bits + (q << 1);
++                bias = (int)((switch_bits + 1) << rice_order) - (int)(1U << exp_order);
++            } else {
++                bits = q + 1 + rice_order;
++                bias = ((int)q - 1) << rice_order;
++            }
++            if (bits > 31) {
++                prores_run_q_lut[c][idx] = 0;
++                prores_lev_q_lut[c][idx] = 0;
++            } else {
++                prores_run_q_lut[c][idx] =
++                    (uint16_t)(bits | ((uint16_t)(uint8_t)(int8_t)bias << 8));
++                prores_lev_q_lut[c][idx] =
++                    (uint16_t)(bits | ((uint16_t)(uint8_t)(int8_t)(bias + 1) << 8));
++            }
++        }
++    }
++
++    for (c = 0; c < 4; c++) {
++        unsigned cb = dc_cb_code[c];
++        for (b = 0; b < 256; b++) {
++            unsigned val, bits;
++            prores_dc_lut[c][b] = 0;
++            if (!b)
++                continue;
++            if (prores_decode_cw_slow((uint32_t)b << 24, cb, &val, &bits) < 0)
++                continue;
++            if (bits <= 8) {
++                unsigned next_dc_cb = dc_to_cb_idx[FFMIN(val, 6U)];
++                prores_dc_lut[c][b] =
++                    (uint16_t)(bits | (next_dc_cb << 4) | (val << 8));
++            }
++        }
++    }
++
++    {
++        static const enum idct_permutation_type perm_types[2] = {
++            FF_IDCT_PERM_NONE, FF_IDCT_PERM_TRANSPOSE
++        };
++        for (unsigned pt = 0; pt < 2; pt++) {
++            uint8_t perm[64], scan_p[64], scan_i[64];
++            ff_init_scantable_permutation(perm, perm_types[pt]);
++            ff_permute_scantable(scan_p, ff_prores_progressive_scan, perm);
++            ff_permute_scantable(scan_i, ff_prores_interlaced_scan,  perm);
++            for (unsigned pos = 0; pos < 2048; pos++) {
++                prores_scatter5[pt][0][pos] = (uint16_t)(((pos & 31U) << 6) + scan_p[pos >> 5]);
++                prores_scatter5[pt][1][pos] = (uint16_t)(((pos & 31U) << 6) + scan_i[pos >> 5]);
++            }
++            for (unsigned pos = 0; pos < 1024; pos++) {
++                prores_scatter4[pt][0][pos] = (uint16_t)(((pos & 15U) << 6) + scan_p[pos >> 4]);
++                prores_scatter4[pt][1][pos] = (uint16_t)(((pos & 15U) << 6) + scan_i[pos >> 4]);
++            }
++        }
++    }
++}
++
++static av_always_inline uint32_t prores_peek32_safe(const uint8_t *buf, unsigned buf_size,
++                                                    unsigned bit_idx)
++{
++    unsigned byte_idx = bit_idx >> 3;
++    unsigned bit_off  = bit_idx & 7;
++    uint64_t tmp = 0;
++    unsigned rem;
++
++    if (byte_idx + 8 <= buf_size)
++        return (uint32_t)((AV_RB64(buf + byte_idx) << bit_off) >> 32);
++
++    if (byte_idx >= buf_size)
++        return 0;
++
++    rem = buf_size - byte_idx;
++    for (unsigned k = 0; k < rem; k++)
++        tmp |= (uint64_t)buf[byte_idx + k] << (56 - (k << 3));
++    return (uint32_t)((tmp << bit_off) >> 32);
++}
++
++static av_always_inline int decode_dc_coeffs(const uint8_t *buf, unsigned buf_size,
++                                             int16_t *out, int blocks_per_slice,
++                                             unsigned *pbit_idx, uint64_t *pbitbuf,
++                                             unsigned *pbits_valid)
++{
++    const unsigned total_bits = buf_size << 3;
++    const unsigned safe_limit = total_bits > 64 ? total_bits - 64 : 0;
++    unsigned bit_idx = 0, bits_valid = 0, bits, code, dc_cb;
++    uint64_t bitbuf = 0;
++    int16_t prev_dc;
++    int i, sign;
++
++    if (safe_limit) {
++        bitbuf     = AV_RB64(buf);
++        bits_valid = 64;
++        if (prores_decode_cw_slow((uint32_t)(bitbuf >> 32), FIRST_DC_CB, &code, &bits) < 0)
++            return AVERROR_INVALIDDATA;
++        bitbuf    <<= bits;
++        bits_valid -= bits;
++        bit_idx     = bits;
++    } else {
++        if (prores_decode_cw_slow(prores_peek32_safe(buf, buf_size, 0), FIRST_DC_CB, &code, &bits) < 0)
++            return AVERROR_INVALIDDATA;
++        bit_idx = bits;
++    }
++
++    prev_dc = TOSIGNED(code);
++    out[0]  = prev_dc;
++    out    += 64;
++
++    dc_cb = 3; /* dc_to_cb_idx[5] -> 0x70 */
++    sign  = 0;
++    for (i = 1; i < blocks_per_slice; i++, out += 64) {
++        if (bit_idx < safe_limit) {
++            uint16_t e;
++            if (bits_valid < 8) {
++                bitbuf     = AV_RB64(buf + (bit_idx >> 3)) << (bit_idx & 7);
++                bits_valid = 64 - (bit_idx & 7);
++            }
++            e = prores_dc_lut[dc_cb][bitbuf >> 56];
++            if (e) {
++                bits        = e & 0xF;
++                dc_cb       = (e >> 4) & 0xF;
++                code        = e >> 8;
++                bitbuf    <<= bits;
++                bits_valid -= bits;
++                bit_idx    += bits;
++            } else {
++                bitbuf     = AV_RB64(buf + (bit_idx >> 3)) << (bit_idx & 7);
++                bits_valid = 64 - (bit_idx & 7);
++                if (prores_decode_cw_slow((uint32_t)(bitbuf >> 32), dc_cb_code[dc_cb], &code, &bits) < 0)
++                    return AVERROR_INVALIDDATA;
++                dc_cb       = dc_to_cb_idx[FFMIN(code, 6U)];
++                bitbuf    <<= bits;
++                bits_valid -= bits;
++                bit_idx    += bits;
++            }
++        } else {
++            if (prores_decode_cw_slow(prores_peek32_safe(buf, buf_size, bit_idx),
++                                      dc_cb_code[dc_cb], &code, &bits) < 0)
++                return AVERROR_INVALIDDATA;
++            dc_cb      = dc_to_cb_idx[FFMIN(code, 6U)];
++            bit_idx   += bits;
++            bits_valid = 0;
++        }
++
++        if (code) sign ^= -(int)(code & 1);
++        else      sign  = 0;
++        prev_dc += (int16_t)((((int)(code + 1) >> 1) ^ sign) - sign);
++        out[0]   = prev_dc;
++    }
++
++    *pbit_idx    = bit_idx;
++    *pbitbuf     = bitbuf;
++    *pbits_valid = bits_valid;
++    return 0;
++}
++
++static av_always_inline int decode_ac_coeffs_resume(AVCodecContext *avctx,
++                                                    const uint8_t *buf, unsigned buf_size,
++                                                    unsigned bit_idx, uint64_t bitbuf,
++                                                    unsigned bits_valid,
++                                                    unsigned pos, unsigned run_cb, unsigned lev_cb,
++                                                    int16_t *out, int log2_block_count)
+ {
+     const ProresContext *ctx = avctx->priv_data;
+     const uint8_t *const scan = ctx->scan;
+-    int block_mask, sign;
+-    unsigned pos, run, level;
+-    int max_coeffs, i, left_bits;
+-    int log2_block_count = av_log2(blocks_per_slice);
+-    uint64_t bitbuf = gb->bits;
+-    unsigned bits_valid = gb->bits_valid;
+-    const uint8_t *ptr = gb->ptr;
+-    const uint8_t *const buf_end = gb->buffer_end;
++    const unsigned blocks_per_slice = 1U << log2_block_count;
++    const unsigned block_mask       = blocks_per_slice - 1;
++    const unsigned max_coeffs       = 64U << log2_block_count;
++    const unsigned total_bits       = buf_size << 3;
++    const uint8_t *const safe_ptr   = buf_size > 14 ? buf + buf_size - 14 : buf;
++    const uint8_t *ptr;
++    int sign;
++
++    if ((bit_idx >> 3) + 14 < buf_size) {
++        ptr        = buf + (bit_idx >> 3);
++        bitbuf     = AV_RB64(ptr) << (bit_idx & 7);
++        ptr       += 8;
++        bits_valid = 64 - (bit_idx & 7);
++
++        while (ptr < safe_ptr) {
++            uint16_t re, le;
++            unsigned bits_r, bits_l;
++
++            if (bits_valid < 18) {
++                bitbuf     |= (AV_RB64(ptr) >> 24) << (24 - bits_valid);
++                ptr        += 5;
++                bits_valid += 40;
++            }
+ 
+-    run   = 4;
+-    level = 2;
++            re = prores_ac_run_lut[run_cb][bitbuf >> 56];
++            if (re) {
++                bits_r      = re & 0xF;
++                run_cb      = (re >> 4) & 0xF;
++                pos        += re >> 8;
++                bitbuf    <<= bits_r;
++                bits_valid -= bits_r;
++            } else {
++                uint16_t qe;
++                unsigned run_val;
++                if (bits_valid < 32) {
++                    bitbuf     |= (uint64_t)AV_RB32(ptr) << (32 - bits_valid);
++                    ptr        += 4;
++                    bits_valid += 32;
++                }
++                qe     = prores_run_q_lut[run_cb][av_log2((uint32_t)(bitbuf >> 32))];
++                bits_r = qe & 0xFF;
++                if (!bits_r)
++                    return AVERROR_INVALIDDATA;
++                run_val     = (unsigned)(bitbuf >> (64 - bits_r)) + (int8_t)(qe >> 8);
++                run_cb      = run_to_cb_idx[FFMIN(run_val, 15U)];
++                pos        += run_val + 1;
++                bitbuf    <<= bits_r;
++                bits_valid -= bits_r;
++                if (bits_valid < 10) {
++                    bitbuf     |= (uint64_t)AV_RB32(ptr) << (32 - bits_valid);
++                    ptr        += 4;
++                    bits_valid += 32;
++                }
++            }
+ 
+-    max_coeffs = 64 << log2_block_count;
+-    block_mask = blocks_per_slice - 1;
+-    left_bits  = get_bits_left(gb);
++            if (pos >= max_coeffs) {
++                av_log(avctx, AV_LOG_ERROR, "ac tex damaged %d, %d\n", pos, max_coeffs);
++                return AVERROR_INVALIDDATA;
++            }
+ 
+-    for (pos = block_mask;;) {
+-        unsigned int bits_run, bits_level;
++            le = prores_ac_lev_lut[lev_cb][bitbuf >> 54];
++            if (le) {
++                bits_l      = le & 0xF;
++                lev_cb      = (le >> 4) & 0xF;
++                bitbuf    <<= bits_l;
++                bits_valid -= bits_l;
++                out[((pos & block_mask) << 6) + scan[pos >> log2_block_count]] = (int8_t)(le >> 8);
++            } else {
++                uint16_t qe;
++                uint32_t raw;
++                unsigned lev_val;
++                if (bits_valid < 32) {
++                    bitbuf     |= (uint64_t)AV_RB32(ptr) << (32 - bits_valid);
++                    ptr        += 4;
++                    bits_valid += 32;
++                }
++                qe     = prores_lev_q_lut[lev_cb][av_log2((uint32_t)(bitbuf >> 32))];
++                bits_l = qe & 0xFF;
++                if (!bits_l)
++                    return AVERROR_INVALIDDATA;
++                raw         = (uint32_t)(bitbuf >> (63 - bits_l));
++                lev_val     = (raw >> 1) + (int8_t)(qe >> 8);
++                sign        = -(int)(raw & 1);
++                bitbuf    <<= bits_l + 1;
++                bits_valid -= bits_l + 1;
++                lev_cb      = lev_to_cb_idx[FFMIN(lev_val, 9U)];
++                out[((pos & block_mask) << 6) + scan[pos >> log2_block_count]] =
++                    (int16_t)((lev_val ^ sign) - sign);
++            }
++        }
++
++        bit_idx = (unsigned)((ptr - buf) << 3) - bits_valid;
++    }
++
++    for (;;) {
++        int left_bits = (int)total_bits - (int)bit_idx;
++        uint32_t peek;
++        unsigned val, bits;
+ 
+         if (left_bits <= 0)
+             break;
+-        if (left_bits < 32) {
+-            if (bits_valid < (unsigned)left_bits && ptr < buf_end) {
+-                bitbuf     |= (uint64_t)AV_RB32(ptr) << (32 - bits_valid);
+-                ptr        += 4;
+-                bits_valid += 32;
+-            }
+-            if (!(bitbuf >> (64 - left_bits)))
+-                break;
+-        }
++        peek = prores_peek32_safe(buf, buf_size, bit_idx);
++        if (left_bits < 32 && !(peek >> (32 - left_bits)))
++            break;
+ 
+-        if (prores_read_codeword(&bitbuf, &bits_valid, &ptr, buf_end,
+-                                 run_to_cb[FFMIN(run, 15U)], &run, &bits_run) < 0)
++        if (prores_decode_cw_slow(peek, ac_cb_code[run_cb], &val, &bits) < 0)
+             return AVERROR_INVALIDDATA;
+-        left_bits -= (int)bits_run;
++        bit_idx += bits;
++        run_cb   = run_to_cb_idx[FFMIN(val, 15U)];
+ 
+-        pos += run + 1;
++        pos += val + 1;
+         if (pos >= max_coeffs) {
+             av_log(avctx, AV_LOG_ERROR, "ac tex damaged %d, %d\n", pos, max_coeffs);
+             return AVERROR_INVALIDDATA;
+         }
+ 
+-        if (prores_read_codeword(&bitbuf, &bits_valid, &ptr, buf_end,
+-                                 lev_to_cb[FFMIN(level, 9U)], &level, &bits_level) < 0)
++        peek = prores_peek32_safe(buf, buf_size, bit_idx);
++        if (prores_decode_cw_slow(peek, ac_cb_code[lev_cb], &val, &bits) < 0)
+             return AVERROR_INVALIDDATA;
+-        level += 1;
+-
+-        i = pos >> log2_block_count;
++        bit_idx += bits;
++        val     += 1;
++        lev_cb   = lev_to_cb_idx[FFMIN(val, 9U)];
+ 
+-        if (bits_valid) {
+-            sign        = -(int)(bitbuf >> 63);
+-            bitbuf    <<= 1;
+-            bits_valid--;
+-        } else {
++        if (bit_idx < total_bits)
++            sign = -((buf[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1);
++        else
+             sign = 0;
+-        }
+-        left_bits -= (int)bits_level + 1;
+-        out[((pos & block_mask) << 6) + scan[i]] = (int16_t)((level ^ sign) - sign);
++        bit_idx += 1;
++
++        out[((pos & block_mask) << 6) + scan[pos >> log2_block_count]] =
++            (int16_t)((val ^ sign) - sign);
+     }
+ 
+     return 0;
+ }
+ 
+-static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
+-                             uint16_t *dst, int dst_stride,
+-                             const uint8_t *buf, unsigned buf_size,
+-                             const int16_t *qmat)
++static int decode_ac_coeffs(AVCodecContext *avctx, const uint8_t *buf, unsigned buf_size,
++                            unsigned bit_idx, uint64_t bitbuf, unsigned bits_valid,
++                            int16_t *out, int blocks_per_slice)
++{
++    int log2_block_count = av_log2(blocks_per_slice);
++    unsigned pos = (unsigned)blocks_per_slice - 1;
++    if (log2_block_count == 5)
++        return decode_ac_coeffs_resume(avctx, buf, buf_size, bit_idx, bitbuf, bits_valid, pos, 0, 1, out, 5);
++    if (log2_block_count == 4)
++        return decode_ac_coeffs_resume(avctx, buf, buf_size, bit_idx, bitbuf, bits_valid, pos, 0, 1, out, 4);
++    return decode_ac_coeffs_resume(avctx, buf, buf_size, bit_idx, bitbuf, bits_valid, pos, 0, 1, out, log2_block_count);
++}
++
++/* Interleaved dual-stream AC decoder: dispatches zero-spill BMI2 NASM kernel
++ * when available (overlapping two independent streams to hide LUT-load latency),
++ * falling back cleanly to single-stream C on pre-BMI2 CPUs. */
++static int decode_ac_coeffs_dual(AVCodecContext *avctx,
++                                 const uint8_t *buf_a, unsigned buf_size_a,
++                                 unsigned bit_idx_a, int16_t *out_a,
++                                 const uint8_t *buf_b, unsigned buf_size_b,
++                                 unsigned bit_idx_b, int16_t *out_b,
++                                 int blocks_per_slice)
+ {
+     const ProresContext *ctx = avctx->priv_data;
+-    LOCAL_ALIGNED_32(int16_t, blocks, [8*4*64]);
+-    int16_t *block;
+-    GetBitContext gb;
+-    int i, blocks_per_slice = slice->mb_count<<2;
++    int log2_block_count = av_log2(blocks_per_slice);
++    int (*dual_fn)(ProresAcDualState *st) = NULL;
++    const uint16_t *scatter = NULL;
++    int perm_idx = ctx->prodsp.idct_permutation_type == FF_IDCT_PERM_TRANSPOSE ? 1 :
++                   ctx->prodsp.idct_permutation_type == FF_IDCT_PERM_NONE      ? 0 : -1;
++    int inter = ctx->frame_type != 0;
+     int ret;
+ 
+-    memset(blocks, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
++    if (perm_idx >= 0) {
++        if (log2_block_count == 5) {
++            dual_fn = ctx->prodsp.decode_ac_dual5;
++            scatter = prores_scatter5[perm_idx][inter];
++        } else if (log2_block_count == 4) {
++            dual_fn = ctx->prodsp.decode_ac_dual4;
++            scatter = prores_scatter4[perm_idx][inter];
++        }
++    }
+ 
+-    init_get_bits(&gb, buf, buf_size << 3);
++    if (dual_fn && (bit_idx_a >> 3) + 14 < buf_size_a && (bit_idx_b >> 3) + 14 < buf_size_b) {
++        ProresAcDualState st;
++        const uint8_t *pa = buf_a + (bit_idx_a >> 3);
++        const uint8_t *pb = buf_b + (bit_idx_b >> 3);
++        st.ptr_a     = pa + 8;
++        st.safe_a    = buf_a + buf_size_a - 14;
++        st.ptr_b     = pb + 8;
++        st.safe_b    = buf_b + buf_size_b - 14;
++        st.bb_a      = AV_RB64(pa) << (bit_idx_a & 7);
++        st.bb_b      = AV_RB64(pb) << (bit_idx_b & 7);
++        st.out_a     = out_a;
++        st.out_b     = out_b;
++        st.scatter   = scatter;
++        st.run_lut   = &prores_ac_run_lut[0][0];
++        st.lev_lut   = &prores_ac_lev_lut[0][0];
++        st.run_q_lut = &prores_run_q_lut[0][0];
++        st.lev_q_lut = &prores_lev_q_lut[0][0];
++        st.va        = 64 - (bit_idx_a & 7);
++        st.vb        = 64 - (bit_idx_b & 7);
++        st.pos_a     = (unsigned)blocks_per_slice - 1;
++        st.pos_b     = (unsigned)blocks_per_slice - 1;
++        st.run_cb_a  = 0;
++        st.lev_cb_a  = 1;
++        st.run_cb_b  = 0;
++        st.lev_cb_b  = 1;
++
++        if (dual_fn(&st) < 0)
++            return AVERROR_INVALIDDATA;
+ 
+-    if ((ret = decode_dc_coeffs(&gb, blocks, blocks_per_slice)) < 0)
+-        return ret;
+-    if ((ret = decode_ac_coeffs(avctx, &gb, blocks, blocks_per_slice)) < 0)
++        bit_idx_a = (unsigned)((st.ptr_a - buf_a) << 3) - st.va;
++        bit_idx_b = (unsigned)((st.ptr_b - buf_b) << 3) - st.vb;
++
++        if (log2_block_count == 5) {
++            if ((ret = decode_ac_coeffs_resume(avctx, buf_a, buf_size_a, bit_idx_a, 0, 0,
++                                               st.pos_a, st.run_cb_a, st.lev_cb_a, out_a, 5)) < 0)
++                return ret;
++            return decode_ac_coeffs_resume(avctx, buf_b, buf_size_b, bit_idx_b, 0, 0,
++                                           st.pos_b, st.run_cb_b, st.lev_cb_b, out_b, 5);
++        }
++        if ((ret = decode_ac_coeffs_resume(avctx, buf_a, buf_size_a, bit_idx_a, 0, 0,
++                                           st.pos_a, st.run_cb_a, st.lev_cb_a, out_a, 4)) < 0)
++            return ret;
++        return decode_ac_coeffs_resume(avctx, buf_b, buf_size_b, bit_idx_b, 0, 0,
++                                       st.pos_b, st.run_cb_b, st.lev_cb_b, out_b, 4);
++    }
++
++    if ((ret = decode_ac_coeffs(avctx, buf_a, buf_size_a, bit_idx_a, 0, 0, out_a, blocks_per_slice)) < 0)
+         return ret;
++    return decode_ac_coeffs(avctx, buf_b, buf_size_b, bit_idx_b, 0, 0, out_b, blocks_per_slice);
++}
+ 
+-    block = blocks;
++static void put_luma_blocks(const ProresContext *ctx, int mb_count,
++                            uint16_t *dst, int dst_stride,
++                            int16_t *block, const int16_t *qmat)
++{
++    int i;
+     if (ctx->prodsp.idct_put2) {
+-        for (i = 0; i < slice->mb_count; i++) {
++        for (i = 0; i < mb_count; i++) {
+             ctx->prodsp.idct_put2(dst,                dst + 8,                dst_stride, block + (0 << 6), qmat);
+             ctx->prodsp.idct_put2(dst + 4*dst_stride, dst + 4*dst_stride + 8, dst_stride, block + (2 << 6), qmat);
+             block += 4 * 64;
+             dst += 16;
+         }
+     } else {
+-        for (i = 0; i < slice->mb_count; i++) {
++        for (i = 0; i < mb_count; i++) {
+             ctx->prodsp.idct_put(dst,              dst_stride, block+(0<<6), qmat);
+             ctx->prodsp.idct_put(dst             +8, dst_stride, block+(1<<6), qmat);
+             ctx->prodsp.idct_put(dst+4*dst_stride  , dst_stride, block+(2<<6), qmat);
+@@ -638,6 +947,56 @@ static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
+             dst += 16;
+         }
+     }
++}
++
++static void put_chroma_blocks(const ProresContext *ctx, int mb_count,
++                              uint16_t *dst, int dst_stride,
++                              int16_t *block, const int16_t *qmat,
++                              int log2_blocks_per_mb)
++{
++    int i, j;
++    if (ctx->prodsp.idct_put2) {
++        for (i = 0; i < mb_count; i++) {
++            for (j = 0; j < log2_blocks_per_mb; j++) {
++                ctx->prodsp.idct_put2(dst, dst + 4 * dst_stride, dst_stride, block, qmat);
++                block += 2 * 64;
++                dst += 8;
++            }
++        }
++    } else {
++        for (i = 0; i < mb_count; i++) {
++            for (j = 0; j < log2_blocks_per_mb; j++) {
++                ctx->prodsp.idct_put(dst,              dst_stride, block+(0<<6), qmat);
++                ctx->prodsp.idct_put(dst+4*dst_stride, dst_stride, block+(1<<6), qmat);
++                block += 2*64;
++                dst += 8;
++            }
++        }
++    }
++}
++
++static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
++                             uint16_t *dst, int dst_stride,
++                             const uint8_t *buf, unsigned buf_size,
++                             const int16_t *qmat)
++{
++    const ProresContext *ctx = avctx->priv_data;
++    LOCAL_ALIGNED_32(int16_t, blocks, [8*4*64]);
++    int blocks_per_slice = slice->mb_count<<2;
++    unsigned bit_idx, bits_valid;
++    uint64_t bitbuf;
++    int ret;
++
++    memset(blocks, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
++
++    if ((ret = decode_dc_coeffs(buf, buf_size, blocks, blocks_per_slice,
++                                &bit_idx, &bitbuf, &bits_valid)) < 0)
++        return ret;
++    if ((ret = decode_ac_coeffs(avctx, buf, buf_size, bit_idx, bitbuf, bits_valid,
++                                blocks, blocks_per_slice)) < 0)
++        return ret;
++
++    put_luma_blocks(ctx, slice->mb_count, dst, dst_stride, blocks, qmat);
+     return 0;
+ }
+ 
+@@ -646,44 +1005,65 @@ static int decode_slice_chroma(AVCodecContext *avctx, SliceContext *slice,
+                                const uint8_t *buf, unsigned buf_size,
+                                const int16_t *qmat, int log2_blocks_per_mb)
+ {
+-    ProresContext *ctx = avctx->priv_data;
++    const ProresContext *ctx = avctx->priv_data;
+     LOCAL_ALIGNED_32(int16_t, blocks, [8*4*64]);
+-    int16_t *block;
+-    GetBitContext gb;
+-    int i, j, blocks_per_slice = slice->mb_count << log2_blocks_per_mb;
++    int blocks_per_slice = slice->mb_count << log2_blocks_per_mb;
+     int ret;
+ 
+     memset(blocks, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+ 
+     /* Some encodes have empty chroma scans to simulate grayscale */
+     if (buf_size) {
+-        init_get_bits(&gb, buf, buf_size << 3);
++        unsigned bit_idx, bits_valid;
++        uint64_t bitbuf;
+ 
+-        if ((ret = decode_dc_coeffs(&gb, blocks, blocks_per_slice)) < 0)
++        if ((ret = decode_dc_coeffs(buf, buf_size, blocks, blocks_per_slice,
++                                    &bit_idx, &bitbuf, &bits_valid)) < 0)
+             return ret;
+-        if ((ret = decode_ac_coeffs(avctx, &gb, blocks, blocks_per_slice)) < 0)
++        if ((ret = decode_ac_coeffs(avctx, buf, buf_size, bit_idx, bitbuf, bits_valid,
++                                    blocks, blocks_per_slice)) < 0)
+             return ret;
+     }
+ 
+-    block = blocks;
+-    if (ctx->prodsp.idct_put2) {
+-        for (i = 0; i < slice->mb_count; i++) {
+-            for (j = 0; j < log2_blocks_per_mb; j++) {
+-                ctx->prodsp.idct_put2(dst, dst + 4 * dst_stride, dst_stride, block, qmat);
+-                block += 2 * 64;
+-                dst += 8;
+-            }
+-        }
+-    } else {
+-        for (i = 0; i < slice->mb_count; i++) {
+-            for (j = 0; j < log2_blocks_per_mb; j++) {
+-                ctx->prodsp.idct_put(dst,              dst_stride, block+(0<<6), qmat);
+-                ctx->prodsp.idct_put(dst+4*dst_stride, dst_stride, block+(1<<6), qmat);
+-                block += 2*64;
+-                dst += 8;
+-            }
+-        }
++    put_chroma_blocks(ctx, slice->mb_count, dst, dst_stride, blocks, qmat, log2_blocks_per_mb);
++    return 0;
++}
++
++static int decode_slice_chroma_dual(AVCodecContext *avctx, SliceContext *slice,
++                                    uint16_t *dst_u, uint16_t *dst_v, int dst_stride,
++                                    const uint8_t *buf_u, unsigned u_size,
++                                    const uint8_t *buf_v, unsigned v_size,
++                                    const int16_t *qmat, int log2_blocks_per_mb)
++{
++    const ProresContext *ctx = avctx->priv_data;
++    LOCAL_ALIGNED_32(int16_t, blocks_u, [8*4*64]);
++    LOCAL_ALIGNED_32(int16_t, blocks_v, [8*4*64]);
++    int blocks_per_slice = slice->mb_count << log2_blocks_per_mb;
++    unsigned bit_idx_u, bit_idx_v, valid_u, valid_v;
++    uint64_t bb_u, bb_v;
++    int ret;
++
++    if (!u_size || !v_size) {
++        if ((ret = decode_slice_chroma(avctx, slice, dst_u, dst_stride, buf_u, u_size, qmat, log2_blocks_per_mb)) < 0)
++            return ret;
++        return decode_slice_chroma(avctx, slice, dst_v, dst_stride, buf_v, v_size, qmat, log2_blocks_per_mb);
++    }
++
++    memset(blocks_u, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
++    memset(blocks_v, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
++
++    if (decode_dc_coeffs(buf_u, u_size, blocks_u, blocks_per_slice, &bit_idx_u, &bb_u, &valid_u) < 0 ||
++        decode_dc_coeffs(buf_v, v_size, blocks_v, blocks_per_slice, &bit_idx_v, &bb_v, &valid_v) < 0 ||
++        decode_ac_coeffs_dual(avctx, buf_u, u_size, bit_idx_u, blocks_u,
++                              buf_v, v_size, bit_idx_v, blocks_v, blocks_per_slice) < 0) {
++        /* Preserve exact single-plane error isolation & logging on damaged slices */
++        if ((ret = decode_slice_chroma(avctx, slice, dst_u, dst_stride, buf_u, u_size, qmat, log2_blocks_per_mb)) < 0)
++            return ret;
++        return decode_slice_chroma(avctx, slice, dst_v, dst_stride, buf_v, v_size, qmat, log2_blocks_per_mb);
+     }
++
++    put_chroma_blocks(ctx, slice->mb_count, dst_u, dst_stride, blocks_u, qmat, log2_blocks_per_mb);
++    put_chroma_blocks(ctx, slice->mb_count, dst_v, dst_stride, blocks_v, qmat, log2_blocks_per_mb);
+     return 0;
+ }
+ 
+@@ -801,15 +1181,11 @@ static int decode_slice_thread(AVCodecContext *avctx, void *arg, int jobnr, int
+         return ret;
+ 
+     if (!(avctx->flags & AV_CODEC_FLAG_GRAY)) {
+-        ret = decode_slice_chroma(avctx, slice, (uint16_t*)dest_u, chroma_stride,
+-                                  buf + y_data_size, u_data_size,
+-                                  qmat_chroma_scaled, log2_chroma_blocks_per_mb);
+-        if (ret < 0)
+-            return ret;
+-
+-        ret = decode_slice_chroma(avctx, slice, (uint16_t*)dest_v, chroma_stride,
+-                                  buf + y_data_size + u_data_size, v_data_size,
+-                                  qmat_chroma_scaled, log2_chroma_blocks_per_mb);
++        ret = decode_slice_chroma_dual(avctx, slice, (uint16_t*)dest_u, (uint16_t*)dest_v,
++                                       chroma_stride,
++                                       buf + y_data_size, u_data_size,
++                                       buf + y_data_size + u_data_size, v_data_size,
++                                       qmat_chroma_scaled, log2_chroma_blocks_per_mb);
+         if (ret < 0)
+             return ret;
+     }
+@@ -826,13 +1202,173 @@ static int decode_slice_thread(AVCodecContext *avctx, void *arg, int jobnr, int
+     return 0;
+ }
+ 
++static int decode_slice_pair_thread(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
++{
++    const ProresContext *ctx = avctx->priv_data;
++    int idx0 = jobnr << 1;
++    int idx1 = idx0 + 1;
++    SliceContext *s0, *s1;
++    const uint8_t *b0, *b1;
++    int h0, h1, q0, q1, y0, u0, v0, a0, y1, u1, v1, a1;
++    int luma_stride, chroma_stride, mb_x_shift, log2_chroma_blocks_per_mb;
++    int off0, off1, blocks_per_slice;
++    uint8_t *dy0, *du0, *dv0, *dy1, *du1, *dv1;
++    AVFrame *pic = ctx->frame;
++    LOCAL_ALIGNED_32(int16_t, qm_l0, [64]);
++    LOCAL_ALIGNED_32(int16_t, qm_c0, [64]);
++    LOCAL_ALIGNED_32(int16_t, qm_l1, [64]);
++    LOCAL_ALIGNED_32(int16_t, qm_c1, [64]);
++    const int16_t *p_qm_l1, *p_qm_c1;
++    LOCAL_ALIGNED_32(int16_t, blocks_y0, [8*4*64]);
++    LOCAL_ALIGNED_32(int16_t, blocks_y1, [8*4*64]);
++    unsigned bit_idx0, bit_idx1, valid0, valid1;
++    uint64_t bb0, bb1;
++
++    if (idx1 >= ctx->slice_count)
++        return decode_slice_thread(avctx, arg, idx0, threadnr);
++
++    s0 = &ctx->slices[idx0];
++    s1 = &ctx->slices[idx1];
++    if (s0->mb_count != s1->mb_count) {
++        decode_slice_thread(avctx, arg, idx0, threadnr);
++        return decode_slice_thread(avctx, arg, idx1, threadnr);
++    }
++
++    b0 = s0->data;
++    b1 = s1->data;
++    h0 = b0[0] >> 3;
++    h1 = b1[0] >> 3;
++    y0 = AV_RB16(b0 + 2);
++    u0 = AV_RB16(b0 + 4);
++    v0 = (h0 > 7) ? AV_RB16(b0 + 6) : (s0->data_size - y0 - u0 - h0);
++    a0 = s0->data_size - y0 - u0 - v0 - h0;
++    y1 = AV_RB16(b1 + 2);
++    u1 = AV_RB16(b1 + 4);
++    v1 = (h1 > 7) ? AV_RB16(b1 + 6) : (s1->data_size - y1 - u1 - h1);
++    a1 = s1->data_size - y1 - u1 - v1 - h1;
++
++    if (y0 < 0 || u0 < 0 || v0 < 0 || h0 + y0 + u0 + v0 > s0->data_size ||
++        y1 < 0 || u1 < 0 || v1 < 0 || h1 + y1 + u1 + v1 > s1->data_size) {
++        decode_slice_thread(avctx, arg, idx0, threadnr);
++        return decode_slice_thread(avctx, arg, idx1, threadnr);
++    }
++
++    s0->ret = -1;
++    s1->ret = -1;
++
++    q0 = av_clip(b0[1], 1, 224);
++    q0 = q0 > 128 ? (q0 - 96) << 2 : q0;
++    q1 = av_clip(b1[1], 1, 224);
++    q1 = q1 > 128 ? (q1 - 96) << 2 : q1;
++
++    {
++        const uint8_t *restrict ql = ctx->qmat_luma;
++        const uint8_t *restrict qc = ctx->qmat_chroma;
++        for (int i = 0; i < 64; i++) {
++            qm_l0[i] = (int16_t)(ql[i] * q0);
++            qm_c0[i] = (int16_t)(qc[i] * q0);
++        }
++        if (q1 == q0) {
++            p_qm_l1 = qm_l0;
++            p_qm_c1 = qm_c0;
++        } else {
++            for (int i = 0; i < 64; i++) {
++                qm_l1[i] = (int16_t)(ql[i] * q1);
++                qm_c1[i] = (int16_t)(qc[i] * q1);
++            }
++            p_qm_l1 = qm_l1;
++            p_qm_c1 = qm_c1;
++        }
++    }
++
++    b0 += h0;
++    b1 += h1;
++
++    if (ctx->frame_type == 0) {
++        luma_stride   = pic->linesize[0];
++        chroma_stride = pic->linesize[1];
++    } else {
++        luma_stride   = pic->linesize[0] << 1;
++        chroma_stride = pic->linesize[1] << 1;
++    }
++
++    if (avctx->pix_fmt == AV_PIX_FMT_YUV444P10 || avctx->pix_fmt == AV_PIX_FMT_YUVA444P10 ||
++        avctx->pix_fmt == AV_PIX_FMT_YUV444P12 || avctx->pix_fmt == AV_PIX_FMT_YUVA444P12) {
++        mb_x_shift = 5;
++        log2_chroma_blocks_per_mb = 2;
++    } else {
++        mb_x_shift = 4;
++        log2_chroma_blocks_per_mb = 1;
++    }
++
++    off0 = (s0->mb_y << 4) * luma_stride + (s0->mb_x << 5);
++    dy0  = pic->data[0] + off0;
++    du0  = pic->data[1] + (s0->mb_y << 4) * chroma_stride + (s0->mb_x << mb_x_shift);
++    dv0  = pic->data[2] + (s0->mb_y << 4) * chroma_stride + (s0->mb_x << mb_x_shift);
++
++    off1 = (s1->mb_y << 4) * luma_stride + (s1->mb_x << 5);
++    dy1  = pic->data[0] + off1;
++    du1  = pic->data[1] + (s1->mb_y << 4) * chroma_stride + (s1->mb_x << mb_x_shift);
++    dv1  = pic->data[2] + (s1->mb_y << 4) * chroma_stride + (s1->mb_x << mb_x_shift);
++
++    if (ctx->frame_type && ctx->first_field ^ !!(ctx->frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST)) {
++        dy0  += pic->linesize[0]; du0 += pic->linesize[1]; dv0 += pic->linesize[2]; off0 += pic->linesize[3];
++        dy1  += pic->linesize[0]; du1 += pic->linesize[1]; dv1 += pic->linesize[2]; off1 += pic->linesize[3];
++    }
++
++    /* 1. Interleaved dual-slice Luma decode */
++    blocks_per_slice = s0->mb_count << 2;
++    memset(blocks_y0, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
++    memset(blocks_y1, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
++
++    if (decode_dc_coeffs(b0, y0, blocks_y0, blocks_per_slice, &bit_idx0, &bb0, &valid0) < 0 ||
++        decode_dc_coeffs(b1, y1, blocks_y1, blocks_per_slice, &bit_idx1, &bb1, &valid1) < 0 ||
++        decode_ac_coeffs_dual(avctx, b0, y0, bit_idx0, blocks_y0,
++                              b1, y1, bit_idx1, blocks_y1, blocks_per_slice) < 0) {
++        decode_slice_thread(avctx, arg, idx0, threadnr);
++        return decode_slice_thread(avctx, arg, idx1, threadnr);
++    }
++
++    put_luma_blocks(ctx, s0->mb_count, (uint16_t*)dy0, luma_stride, blocks_y0, qm_l0);
++    put_luma_blocks(ctx, s1->mb_count, (uint16_t*)dy1, luma_stride, blocks_y1, p_qm_l1);
++
++    /* 2. Interleaved U+V chroma decode for slice 0 and slice 1 */
++    if (!(avctx->flags & AV_CODEC_FLAG_GRAY)) {
++        if (decode_slice_chroma_dual(avctx, s0, (uint16_t*)du0, (uint16_t*)dv0, chroma_stride,
++                                     b0 + y0, u0, b0 + y0 + u0, v0, qm_c0, log2_chroma_blocks_per_mb) >= 0) {
++            if (ctx->alpha_info && pic->data[3] && a0)
++                decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off0), luma_stride,
++                                   b0 + y0 + u0 + v0, a0, s0->mb_count);
++            s0->ret = 0;
++        }
++        if (decode_slice_chroma_dual(avctx, s1, (uint16_t*)du1, (uint16_t*)dv1, chroma_stride,
++                                     b1 + y1, u1, b1 + y1 + u1, v1, p_qm_c1, log2_chroma_blocks_per_mb) >= 0) {
++            if (ctx->alpha_info && pic->data[3] && a1)
++                decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off1), luma_stride,
++                                   b1 + y1 + u1 + v1, a1, s1->mb_count);
++            s1->ret = 0;
++        }
++    } else {
++        if (ctx->alpha_info && pic->data[3] && a0)
++            decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off0), luma_stride,
++                               b0 + y0 + u0 + v0, a0, s0->mb_count);
++        if (ctx->alpha_info && pic->data[3] && a1)
++            decode_slice_alpha(ctx, (uint16_t*)(pic->data[3] + off1), luma_stride,
++                               b1 + y1 + u1 + v1, a1, s1->mb_count);
++        s0->ret = 0;
++        s1->ret = 0;
++    }
++
++    return 0;
++}
++
+ static int decode_picture(AVCodecContext *avctx)
+ {
+     ProresContext *ctx = avctx->priv_data;
+     int i;
+     int error = 0;
+ 
+-    avctx->execute2(avctx, decode_slice_thread, NULL, NULL, ctx->slice_count);
++    avctx->execute2(avctx, decode_slice_pair_thread, NULL, NULL, (ctx->slice_count + 1) >> 1);
+ 
+     for (i = 0; i < ctx->slice_count; i++)
+         error += ctx->slices[i].ret < 0;
+diff --git a/libavcodec/proresdsp.h b/libavcodec/proresdsp.h
+index 1d040cf8b9..21b54e0daa 100644
+--- a/libavcodec/proresdsp.h
++++ b/libavcodec/proresdsp.h
+@@ -26,6 +26,30 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++typedef struct ProresAcDualState {
++    const uint8_t  *ptr_a;       /* +0   */
++    const uint8_t  *safe_a;      /* +8   */
++    const uint8_t  *ptr_b;       /* +16  */
++    const uint8_t  *safe_b;      /* +24  */
++    uint64_t        bb_a;        /* +32  */
++    uint64_t        bb_b;        /* +40  */
++    int16_t        *out_a;       /* +48  */
++    int16_t        *out_b;       /* +56  */
++    const uint16_t *scatter;     /* +64  */
++    const uint16_t *run_lut;     /* +72  */
++    const uint16_t *lev_lut;     /* +80  */
++    const uint16_t *run_q_lut;   /* +88  */
++    const uint16_t *lev_q_lut;   /* +96  */
++    uint32_t        va;          /* +104 */
++    uint32_t        vb;          /* +108 */
++    uint32_t        pos_a;       /* +112 */
++    uint32_t        pos_b;       /* +116 */
++    uint32_t        run_cb_a;    /* +120 */
++    uint32_t        lev_cb_a;    /* +124 */
++    uint32_t        run_cb_b;    /* +128 */
++    uint32_t        lev_cb_b;    /* +132 */
++} ProresAcDualState;
++
+ typedef struct ProresDSPContext {
+     int idct_permutation_type;
+     uint8_t idct_permutation[64];
+@@ -33,6 +57,8 @@ typedef struct ProresDSPContext {
+     void (*idct_put2)(uint16_t *out0, uint16_t *out1, ptrdiff_t linesize, int16_t *block, const int16_t *qmat);
+     void (*idct_put_bayer)(uint16_t *out, ptrdiff_t linesize, int32_t *block, const int16_t *qmat,
+                            const uint16_t *lin_curve);
++    int  (*decode_ac_dual5)(ProresAcDualState *st);
++    int  (*decode_ac_dual4)(ProresAcDualState *st);
+ } ProresDSPContext;
+ 
+ void ff_proresdsp_init(ProresDSPContext *dsp, int bits_per_raw_sample);
+diff --git a/libavcodec/x86/proresdsp.asm b/libavcodec/x86/proresdsp.asm
+index f741edf404..4d484dd4be 100644
+--- a/libavcodec/x86/proresdsp.asm
++++ b/libavcodec/x86/proresdsp.asm
+@@ -73,10 +73,10 @@ pw_1_256:       times 16 dw 1
+ pw_88_256:      times 16 dw 0x2008
+ pw_4_256:       times 16 dw 4
+ pw_1019_256:    times 16 dw 1019
+-w4_plus_w2_256: times 8 dw 16384,  21407
+-w4_min_w2_256:  times 8 dw 16384, -21407
+-w4_plus_w6_256: times 8 dw 16384,   8867
+-w4_min_w6_256:  times 8 dw 16384,  -8867
++w4_plus_w4_10:  times 8 dw 16384,  16384
++w4_min_w4_10:   times 8 dw 16384, -16384
++w2_plus_w6_10:  times 8 dw 21407,   8867
++w6_min_w2_10:   times 8 dw  8867, -21407
+ w1_plus_w3_256: times 8 dw 22725,  19265
+ w3_min_w1_256:  times 8 dw 19265, -22725
+ w7_plus_w3_256: times 8 dw  4520,  19265
+@@ -85,6 +85,24 @@ w1_plus_w5_256: times 8 dw 22725,  12873
+ w5_min_w1_256:  times 8 dw 12873, -22725
+ w5_plus_w7_256: times 8 dw 12873,   4520
+ w7_min_w5_256:  times 8 dw  4520, -12873
++pd_hi16_mask:       times 8 dd 0xFFFF0000
++pd_col_round12_w4:  times 8 dd 65534
++pw_col_bias_12_256: times 16 dw 8192
++pw_4091_256:        times 16 dw 4091
++w4_plus_w4_12:      times 8 dw  32767,  32767
++w4_min_w4_12:       times 8 dw  32767, -32767
++w2m_plus_w6_12:     times 8 dw -22723,  17734
++w6_plus_w2m_12:     times 8 dw  17734,  22723
++w1m_plus_w3m_12:    times 8 dw -20085, -27005
++w3m_min_w7_12:      times 8 dw -27005,  -9041
++w5_plus_w1m_12:     times 8 dw  25746,  20085
++w7_min_w5_12:       times 8 dw   9041, -25746
++w5_plus_w7_12:      times 8 dw  25746,   9041
++w1m_min_w5_12:      times 8 dw  20085, -25746
++w7_plus_w3m_12:     times 8 dw   9041, -27005
++w3m_plus_w1m_12:    times 8 dw -27005,  20085
++prores_run_cb_tbl:  dw 2<<8, 2<<8, 1<<8, 1<<8, 0<<8, 5<<8, 5<<8, 5<<8, 5<<8, 4<<8, 4<<8, 4<<8, 4<<8, 4<<8, 4<<8, 6<<8
++prores_lev_cb_tbl:  dw 0<<10, 3<<10, 1<<10, 2<<10, 0<<10, 4<<10, 4<<10, 4<<10, 4<<10, 6<<10
+ %endif
+ 
+ SECTION .text
+@@ -106,38 +124,29 @@ idct_fn
+ 
+ %if HAVE_AVX2_EXTERNAL
+ %macro IDCT10_EVEN_YMM 1 ; rsp_base
+-    SBUTTERFLY3 wd,  0,  1, 10,  8
+-    pmaddwd     m2,  m0, [w4_plus_w6_256]
+-    pmaddwd     m3,  m1, [w4_plus_w6_256]
+-    pmaddwd     m4,  m0, [w4_min_w6_256]
+-    pmaddwd     m5,  m1, [w4_min_w6_256]
+-    pmaddwd     m6,  m0, [w4_min_w2_256]
+-    pmaddwd     m7,  m1, [w4_min_w2_256]
+-    pmaddwd     m0, [w4_plus_w2_256]
+-    pmaddwd     m1, [w4_plus_w2_256]
+-
+-    SBUTTERFLY3 wd,  8,  9, 13, 12
+-    pmaddwd     m10, m8, [w4_plus_w6_256]
+-    pmaddwd     m11, m9, [w4_plus_w6_256]
+-    paddd       m0,  m10
+-    paddd       m1,  m11
+-    pmaddwd     m10, m8, [w4_min_w6_256]
+-    pmaddwd     m11, m9, [w4_min_w6_256]
+-    paddd       m6,  m10
+-    paddd       m7,  m11
+-    pmaddwd     m10, m8, [w4_min_w2_256]
+-    pmaddwd     m11, m9, [w4_min_w2_256]
+-    pmaddwd     m8, [w4_plus_w2_256]
+-    pmaddwd     m9, [w4_plus_w2_256]
+-    psubd       m4,  m10
+-    psubd       m5,  m11
+-    psubd       m2,  m8
+-    psubd       m3,  m9
++    SBUTTERFLY3 wd,  0,  1, 10, 13
++    SBUTTERFLY3 wd, 10, 13,  8, 12
++    pmaddwd     m4,  m0, [w4_min_w4_10]
++    pmaddwd     m5,  m1, [w4_min_w4_10]
++    pmaddwd     m0, [w4_plus_w4_10]
++    pmaddwd     m1, [w4_plus_w4_10]
++    pmaddwd     m2, m10, [w6_min_w2_10]
++    pmaddwd     m3, m13, [w6_min_w2_10]
++    pmaddwd     m8, m10, [w2_plus_w6_10]
++    pmaddwd     m9, m13, [w2_plus_w6_10]
++    psubd       m6,  m0,  m8
++    psubd       m7,  m1,  m9
++    paddd       m0,  m8
++    paddd       m1,  m9
++    paddd       m8,  m4,  m2
++    paddd       m9,  m5,  m3
++    psubd       m4,  m2
++    psubd       m5,  m3
+ 
+     mova [rsp+%1+  0], m0
+     mova [rsp+%1+ 32], m1
+-    mova [rsp+%1+ 64], m2
+-    mova [rsp+%1+ 96], m3
++    mova [rsp+%1+ 64], m8
++    mova [rsp+%1+ 96], m9
+     mova [rsp+%1+128], m4
+     mova [rsp+%1+160], m5
+     mova [rsp+%1+192], m6
+@@ -285,6 +294,243 @@ cglobal prores_idct_put2_10, 5, 6, 15, 384, out0, out1, lsize, block, qmat, lsiz
+     movu [out0q + lsizeq*2], m9
+     movu [out0q + lsize3q ], m10
+     RET
++
++%macro IDCT12_EVEN_YMM 2 ; rsp_base, round_const
++    SBUTTERFLY3 wd,  0,  1, 10, 13
++    SBUTTERFLY3 wd, 10, 13,  8, 12
++    mova        m14, [%2]
++    pmaddwd     m4,  m0, [w4_min_w4_12]
++    pmaddwd     m5,  m1, [w4_min_w4_12]
++    pmaddwd     m0, [w4_plus_w4_12]
++    pmaddwd     m1, [w4_plus_w4_12]
++    paddd       m4,  m14
++    paddd       m5,  m14
++    paddd       m0,  m14
++    paddd       m1,  m14
++
++    mova        m14, [pd_hi16_mask]
++    pslld       m8,  m10, 16
++    pslld       m9,  m13, 16
++    pand        m12, m10, m14
++    pand        m15, m13, m14
++    pmaddwd     m2,  m10, [w6_plus_w2m_12]
++    pmaddwd     m3,  m13, [w6_plus_w2m_12]
++    pmaddwd     m10, [w2m_plus_w6_12]
++    pmaddwd     m13, [w2m_plus_w6_12]
++    paddd       m10, m8
++    paddd       m13, m9
++    psubd       m2,  m12
++    psubd       m3,  m15
++
++    psubd       m6,  m0,  m10
++    psubd       m7,  m1,  m13
++    paddd       m0,  m10
++    paddd       m1,  m13
++    paddd       m8,  m4,  m2
++    paddd       m9,  m5,  m3
++    psubd       m4,  m2
++    psubd       m5,  m3
++
++    mova [rsp+%1+  0], m0
++    mova [rsp+%1+ 32], m1
++    mova [rsp+%1+ 64], m8
++    mova [rsp+%1+ 96], m9
++    mova [rsp+%1+128], m4
++    mova [rsp+%1+160], m5
++    mova [rsp+%1+192], m6
++    mova [rsp+%1+224], m7
++%endmacro
++
++%macro IDCT12_ODD_SHPK_YMM 2 ; rsp_base, shift
++    SBUTTERFLY3 wd,  0,  1, 10,  8
++    SBUTTERFLY3 wd,  8,  9, 13, 11
++
++    mova        m14, [pd_hi16_mask]
++    pslld       m10, m0, 16
++    pslld       m11, m1, 16
++    pand        m12, m0, m14
++    pand        m13, m1, m14
++
++    pmaddwd     m6,  m0, [w7_min_w5_12]
++    pmaddwd     m7,  m1, [w7_min_w5_12]
++    pmaddwd     m2,  m0, [w3m_min_w7_12]
++    pmaddwd     m3,  m1, [w3m_min_w7_12]
++    paddd       m2,  m10
++    paddd       m3,  m11
++    pmaddwd     m4,  m0, [w5_plus_w1m_12]
++    pmaddwd     m5,  m1, [w5_plus_w1m_12]
++    psubd       m4,  m12
++    psubd       m5,  m13
++    pmaddwd     m0, [w1m_plus_w3m_12]
++    pmaddwd     m1, [w1m_plus_w3m_12]
++    paddd       m10, m12
++    paddd       m11, m13
++    paddd       m0,  m10
++    paddd       m1,  m11
++
++    pmaddwd     m10, m8, [w5_plus_w7_12]
++    pmaddwd     m11, m9, [w5_plus_w7_12]
++    paddd       m0,  m10
++    paddd       m1,  m11
++
++    pslld       m10, m8, 16
++    pslld       m11, m9, 16
++    pand        m12, m8, m14
++    pand        m13, m9, m14
++
++    pmaddwd     m14, m8, [w1m_min_w5_12]
++    pmaddwd     m15, m9, [w1m_min_w5_12]
++    psubd       m14, m10
++    psubd       m15, m11
++    paddd       m2,  m14
++    paddd       m3,  m15
++
++    pmaddwd     m14, m8, [w7_plus_w3m_12]
++    pmaddwd     m15, m9, [w7_plus_w3m_12]
++    paddd       m14, m12
++    paddd       m15, m13
++    paddd       m4,  m14
++    paddd       m5,  m15
++
++    pmaddwd     m8,  [w3m_plus_w1m_12]
++    pmaddwd     m9,  [w3m_plus_w1m_12]
++    psubd       m10, m12
++    psubd       m11, m13
++    paddd       m8,  m10
++    paddd       m9,  m11
++    paddd       m6,  m8
++    paddd       m7,  m9
++
++    mova        m8,  [rsp+%1+  0]
++    mova        m9,  [rsp+%1+ 32]
++    SUMSUB_SHPK m8,  m9,  m10, m11, m0,  m1,  %2
++    mova        m0,  [rsp+%1+ 64]
++    mova        m1,  [rsp+%1+ 96]
++    SUMSUB_SHPK m0,  m1,  m9,  m11, m2,  m3,  %2
++    mova        m1,  [rsp+%1+128]
++    mova        m2,  [rsp+%1+160]
++    SUMSUB_SHPK m1,  m2,  m11, m3,  m4,  m5,  %2
++    mova        m2,  [rsp+%1+192]
++    mova        m3,  [rsp+%1+224]
++    SUMSUB_SHPK m2,  m3,  m4,  m5,  m6,  m7,  %2
++%endmacro
++
++INIT_YMM avx2
++cglobal prores_idct_put2_12, 5, 6, 16, 384, out0, out1, lsize, block, qmat, lsize3
++    LOAD_DUAL_QMAT 10,  0
++    LOAD_DUAL_QMAT  8, 32
++    LOAD_DUAL_QMAT 13, 64
++    LOAD_DUAL_QMAT 12, 96
++
++    paddw          m15, m10, [pw_1_256]
++    psraw          m15, 1
++    mova           [rsp + 288], m15
++    por            m15, m8, m13
++    por            m15, m15, m12
++    mova           [rsp + 256], m15
++
++    IDCT12_EVEN_YMM 0, pd_round_row12
++
++    LOAD_DUAL_QMAT 10,  16
++    LOAD_DUAL_QMAT  8,  48
++    LOAD_DUAL_QMAT 13,  80
++    LOAD_DUAL_QMAT 11, 112
++
++    por            m15, m10, m8
++    por            m15, m15, m13
++    por            m15, m15, m11
++    por            m15, m15, [rsp + 256]
++    pxor           m14, m14
++    pcmpeqw        m15, m14
++    mova           [rsp + 256], m15
++
++    IDCT12_ODD_SHPK_YMM 0, 16
++
++    mova           m14, [rsp + 256]
++    mova           m15, [rsp + 288]
++    pblendvb       m8,  m8,  m15, m14
++    pblendvb       m0,  m0,  m15, m14
++    pblendvb       m1,  m1,  m15, m14
++    pblendvb       m2,  m2,  m15, m14
++    pblendvb       m4,  m4,  m15, m14
++    pblendvb       m11, m11, m15, m14
++    pblendvb       m9,  m9,  m15, m14
++    pblendvb       m10, m10, m15, m14
++
++    TRANSPOSE8x8W  8, 0, 1, 2, 4, 11, 9, 10, 3
++    mova           [rsp + 256], m0
++    mova           [rsp + 288], m2
++    mova           [rsp + 320], m11
++    mova           [rsp + 352], m10
++    SWAP           8, 10
++    SWAP           1,  8
++    SWAP           4, 13
++    SWAP           9, 12
++
++    paddw          m10, [pw_col_bias_12_256]
++    IDCT12_EVEN_YMM 0, pd_col_round12_w4
++
++    mova           m10, [rsp + 256]
++    mova           m8,  [rsp + 288]
++    mova           m13, [rsp + 320]
++    mova           m11, [rsp + 352]
++    IDCT12_ODD_SHPK_YMM 0, 17
++
++    mova           m3, [pw_4_256]
++    mova           m5, [pw_4091_256]
++    pmaxsw         m8,  m3
++    pmaxsw         m0,  m3
++    pmaxsw         m1,  m3
++    pmaxsw         m2,  m3
++    pmaxsw         m4,  m3
++    pmaxsw         m11, m3
++    pmaxsw         m9,  m3
++    pmaxsw         m10, m3
++    pminsw         m8,  m5
++    pminsw         m0,  m5
++    pminsw         m1,  m5
++    pminsw         m2,  m5
++    pminsw         m4,  m5
++    pminsw         m11, m5
++    pminsw         m9,  m5
++    pminsw         m10, m5
++
++    lea            lsize3q, [lsizeq * 3]
++    lea            blockq,  [out0q + 16]
++    cmp            blockq,  out1q
++    je .horiz
++
++    vextracti128   [out0q           ], m8,  0
++    vextracti128   [out1q           ], m8,  1
++    vextracti128   [out0q + lsizeq  ], m0,  0
++    vextracti128   [out1q + lsizeq  ], m0,  1
++    vextracti128   [out0q + lsizeq*2], m1,  0
++    vextracti128   [out1q + lsizeq*2], m1,  1
++    vextracti128   [out0q + lsize3q ], m2,  0
++    vextracti128   [out1q + lsize3q ], m2,  1
++    lea            out0q, [out0q + lsizeq * 4]
++    lea            out1q, [out1q + lsizeq * 4]
++    vextracti128   [out0q           ], m4,  0
++    vextracti128   [out1q           ], m4,  1
++    vextracti128   [out0q + lsizeq  ], m11, 0
++    vextracti128   [out1q + lsizeq  ], m11, 1
++    vextracti128   [out0q + lsizeq*2], m9,  0
++    vextracti128   [out1q + lsizeq*2], m9,  1
++    vextracti128   [out0q + lsize3q ], m10, 0
++    vextracti128   [out1q + lsize3q ], m10, 1
++    RET
++
++.horiz:
++    movu           [out0q           ], m8
++    movu           [out0q + lsizeq  ], m0
++    movu           [out0q + lsizeq*2], m1
++    movu           [out0q + lsize3q ], m2
++    lea            out0q, [out0q + lsizeq * 4]
++    movu           [out0q           ], m4
++    movu           [out0q + lsizeq  ], m11
++    movu           [out0q + lsizeq*2], m9
++    movu           [out0q + lsize3q ], m10
++    RET
+ %endif
+ 
+ %if HAVE_AVX2_EXTERNAL
+@@ -522,6 +768,415 @@ cglobal prores_idct_put_12, 4, 5, 16, 32, pixels, lsize, block, qmat
+     COMBINE_PACK_CLIP_PUT_12 m11,m15, 17, 2, 5
+     COMBINE_PACK_CLIP_PUT_12 m12,m0,  17, 3, 4
+     RET
++
++;-----------------------------------------------------------------------------
++; int ff_prores_decode_ac_dual{5,4}_avx2_bmi2(ProresAcDualState *st)
++; Zero-spill dual-stream interleaved AC decoder using 1-uop BMI2 shlx/shrx.
++;-----------------------------------------------------------------------------
++%macro PRORES_AC_DUAL_FN 1 ; log2_blocks (4 or 5)
++%assign BLOCK_MASK  (1 << %1) - 1
++%assign MAX_COEFFS  64 << %1
++INIT_XMM avx2, bmi2
++cglobal prores_decode_ac_dual%1, 1, 15, 0, 96, t0, t1, t2, bba, bbb, ptra, ptrb, va, vb, posa, posb, rcba, lcba, rcbb, lcbb
++    mov     [rsp + 0], t0q
++    mov     t1q, [t0q + 8]
++    mov     [rsp + 8], t1q             ; safe_a
++    mov     t1q, [t0q + 24]
++    mov     [rsp + 16], t1q            ; safe_b
++    mov     t1q, [t0q + 72]
++    mov     [rsp + 24], t1q            ; run_lut
++    mov     t1q, [t0q + 80]
++    mov     [rsp + 32], t1q            ; lev_lut
++    mov     t1q, [t0q + 48]
++    mov     [rsp + 40], t1q            ; out_a
++    mov     t1q, [t0q + 56]
++    mov     [rsp + 48], t1q            ; out_b
++    mov     t1q, [t0q + 64]
++    mov     [rsp + 56], t1q            ; scatter
++    mov     t1q, [t0q + 88]
++    mov     [rsp + 64], t1q            ; run_q_lut
++    mov     t1q, [t0q + 96]
++    mov     [rsp + 72], t1q            ; lev_q_lut
++
++    mov     bbaq,  [t0q + 32]          ; bb_a
++    mov     bbbq,  [t0q + 40]          ; bb_b
++    mov     ptraq, [t0q + 0]           ; ptr_a
++    mov     ptrbq, [t0q + 16]          ; ptr_b
++    mov     vad,   [t0q + 104]         ; va
++    mov     vbd,   [t0q + 108]         ; vb
++    mov     posad, [t0q + 112]         ; pos_a
++    mov     posbd, [t0q + 116]         ; pos_b
++    mov     rcbad, [t0q + 120]         ; run_cb_a
++    shl     rcbad, 8
++    mov     lcbad, [t0q + 124]         ; lev_cb_a
++    shl     lcbad, 10
++    mov     rcbbd, [t0q + 128]         ; run_cb_b
++    shl     rcbbd, 8
++    mov     lcbbd, [t0q + 132]         ; lev_cb_b
++    shl     lcbbd, 10
++
++.loop:
++    cmp     ptraq, [rsp + 8]
++    jae     .done
++    cmp     ptrbq, [rsp + 16]
++    jae     .done
++
++    cmp     vad, 18
++    jb      .refill_a
++.after_refill_a:
++    cmp     vbd, 18
++    jb      .refill_b
++.after_refill_b:
++
++    ; Parallel 8-bit run LUT lookups for stream A and B
++    mov     t0q, bbaq
++    shr     t0q, 56
++    mov     t2q, bbbq
++    shr     t2q, 56
++    mov     t1q, [rsp + 24]            ; run_lut
++    add     t0q, rcbaq
++    add     t2q, rcbbq
++    movzx   t0d, word [t1q + t0q*2]
++    movzx   t2d, word [t1q + t2q*2]
++
++    test    t0d, t0d
++    jz      .esc_run_a
++    mov     t1d, t0d
++    and     t1d, 0xF
++    shlx    bbaq, bbaq, t1q
++    sub     vad, t1d
++    mov     rcbad, t0d
++    and     rcbad, 0xF0
++    shl     rcbad, 4                   ; next_run_cb_a << 8
++    shr     t0d, 8
++    add     posad, t0d
++.after_run_a:
++
++    test    t2d, t2d
++    jz      .esc_run_b
++    mov     t1d, t2d
++    and     t1d, 0xF
++    shlx    bbbq, bbbq, t1q
++    sub     vbd, t1d
++    mov     rcbbd, t2d
++    and     rcbbd, 0xF0
++    shl     rcbbd, 4                   ; next_run_cb_b << 8
++    shr     t2d, 8
++    add     posbd, t2d
++.after_run_b:
++
++    mov     t0d, posad
++    or      t0d, posbd
++    cmp     t0d, MAX_COEFFS
++    jae     .error
++
++    ; Parallel 10-bit fused level+sign LUT lookups for stream A and B
++    mov     t0q, bbaq
++    shr     t0q, 54
++    mov     t2q, bbbq
++    shr     t2q, 54
++    mov     t1q, [rsp + 32]            ; lev_lut
++    add     t0q, lcbaq
++    add     t2q, lcbbq
++    movzx   t0d, word [t1q + t0q*2]
++    movzx   t2d, word [t1q + t2q*2]
++
++    test    t0d, t0d
++    jz      .esc_lev_a
++    mov     t1d, t0d
++    and     t1d, 0xF
++    shlx    bbaq, bbaq, t1q
++    sub     vad, t1d
++    mov     lcbad, t0d
++    and     lcbad, 0xF0
++    shl     lcbad, 6                   ; next_lev_cb_a << 10
++    shr     t0d, 8
++    movsx   t0d, t0b
++    mov     [rsp + 80], t0w            ; slev_a
++.after_lev_a:
++
++    test    t2d, t2d
++    jz      .esc_lev_b
++    mov     t1d, t2d
++    and     t1d, 0xF
++    shlx    bbbq, bbbq, t1q
++    sub     vbd, t1d
++    mov     lcbbd, t2d
++    and     lcbbd, 0xF0
++    shl     lcbbd, 6                   ; next_lev_cb_b << 10
++    shr     t2d, 8
++    movsx   t2d, t2b                   ; slev_b in t2w
++.do_stores:
++    ; Store B & A via precomputed scatter table (uint16_t scatter[pos])
++    mov     t1q, [rsp + 56]            ; scatter (uint16_t*)
++    movzx   t0d, word [t1q + posbq*2]
++    mov     t1q, [rsp + 48]            ; out_b
++    mov     [t1q + t0q*2], t2w
++
++    mov     t1q, [rsp + 56]            ; scatter (uint16_t*)
++    movzx   t0d, word [t1q + posaq*2]
++    mov     t1q, [rsp + 40]            ; out_a
++    movzx   t2d, word [rsp + 80]
++    mov     [t1q + t0q*2], t2w
++    jmp     .loop
++
++.refill_a:
++    mov     t0q, [ptraq]
++    bswap   t0q
++    shr     t0q, 24
++    mov     t1d, 24
++    sub     t1d, vad
++    shlx    t0q, t0q, t1q
++    or      bbaq, t0q
++    add     ptraq, 5
++    add     vad, 40
++    jmp     .after_refill_a
++
++.refill_b:
++    mov     t0q, [ptrbq]
++    bswap   t0q
++    shr     t0q, 24
++    mov     t1d, 24
++    sub     t1d, vbd
++    shlx    t0q, t0q, t1q
++    or      bbbq, t0q
++    add     ptrbq, 5
++    add     vbd, 40
++    jmp     .after_refill_b
++
++.esc_run_a:
++    mov     [rsp + 84], t2d
++    cmp     vad, 32
++    jae     .esc_run_a_ok
++    mov     t0d, [ptraq]
++    bswap   t0d
++    mov     t1d, 32
++    sub     t1d, vad
++    shlx    t0q, t0q, t1q
++    or      bbaq, t0q
++    add     ptraq, 4
++    add     vad, 32
++.esc_run_a_ok:
++    mov     t0q, bbaq
++    shr     t0q, 32
++    or      t0d, 1
++    bsr     t0d, t0d
++    mov     t1d, rcbad
++    shr     t1d, 3                     ; run_cb_a << 5
++    add     t0d, t1d
++    mov     t1q, [rsp + 64]            ; run_q_lut
++    movzx   t0d, word [t1q + t0q*2]
++    mov     t1d, t0d
++    and     t1d, 0xFF
++    test    t1d, t1d
++    jz      .error
++    mov     t2d, 64
++    sub     t2d, t1d
++    shrx    t2q, bbaq, t2q
++    shlx    bbaq, bbaq, t1q
++    sub     vad, t1d
++    shr     t0d, 8
++    movsx   t0d, t0b
++    add     t0d, t2d                   ; run_val
++    lea     posad, [posaq + t0q + 1]
++    cmp     t0d, 15
++    mov     t1d, 15
++    cmova   t0d, t1d
++    lea     t1q, [rel prores_run_cb_tbl]
++    movzx   rcbad, word [t1q + t0q*2]
++    cmp     vad, 10
++    jae     .esc_run_a_ret
++    mov     t0d, [ptraq]
++    bswap   t0d
++    mov     t1d, 32
++    sub     t1d, vad
++    shlx    t0q, t0q, t1q
++    or      bbaq, t0q
++    add     ptraq, 4
++    add     vad, 32
++.esc_run_a_ret:
++    mov     t2d, [rsp + 84]
++    jmp     .after_run_a
++
++.esc_run_b:
++    cmp     vbd, 32
++    jae     .esc_run_b_ok
++    mov     t0d, [ptrbq]
++    bswap   t0d
++    mov     t1d, 32
++    sub     t1d, vbd
++    shlx    t0q, t0q, t1q
++    or      bbbq, t0q
++    add     ptrbq, 4
++    add     vbd, 32
++.esc_run_b_ok:
++    mov     t0q, bbbq
++    shr     t0q, 32
++    or      t0d, 1
++    bsr     t0d, t0d
++    mov     t1d, rcbbd
++    shr     t1d, 3                     ; run_cb_b << 5
++    add     t0d, t1d
++    mov     t1q, [rsp + 64]            ; run_q_lut
++    movzx   t0d, word [t1q + t0q*2]
++    mov     t1d, t0d
++    and     t1d, 0xFF
++    test    t1d, t1d
++    jz      .error
++    mov     t2d, 64
++    sub     t2d, t1d
++    shrx    t2q, bbbq, t2q
++    shlx    bbbq, bbbq, t1q
++    sub     vbd, t1d
++    shr     t0d, 8
++    movsx   t0d, t0b
++    add     t0d, t2d                   ; run_val
++    lea     posbd, [posbq + t0q + 1]
++    cmp     t0d, 15
++    mov     t1d, 15
++    cmova   t0d, t1d
++    lea     t1q, [rel prores_run_cb_tbl]
++    movzx   rcbbd, word [t1q + t0q*2]
++    cmp     vbd, 10
++    jae     .after_run_b
++    mov     t0d, [ptrbq]
++    bswap   t0d
++    mov     t1d, 32
++    sub     t1d, vbd
++    shlx    t0q, t0q, t1q
++    or      bbbq, t0q
++    add     ptrbq, 4
++    add     vbd, 32
++    jmp     .after_run_b
++
++.esc_lev_a:
++    mov     [rsp + 84], t2d
++    cmp     vad, 32
++    jae     .esc_lev_a_ok
++    mov     t0d, [ptraq]
++    bswap   t0d
++    mov     t1d, 32
++    sub     t1d, vad
++    shlx    t0q, t0q, t1q
++    or      bbaq, t0q
++    add     ptraq, 4
++    add     vad, 32
++.esc_lev_a_ok:
++    mov     t0q, bbaq
++    shr     t0q, 32
++    or      t0d, 1
++    bsr     t0d, t0d
++    mov     t1d, lcbad
++    shr     t1d, 5                     ; lev_cb_a << 5
++    add     t0d, t1d
++    mov     t1q, [rsp + 72]            ; lev_q_lut
++    movzx   t0d, word [t1q + t0q*2]
++    mov     t1d, t0d
++    and     t1d, 0xFF
++    test    t1d, t1d
++    jz      .error
++    mov     t2d, 63
++    sub     t2d, t1d
++    shrx    t2q, bbaq, t2q             ; raw = [cw | sign]
++    inc     t1d
++    shlx    bbaq, bbaq, t1q
++    sub     vad, t1d
++    shr     t0d, 8
++    movsx   t0d, t0b                   ; bias + 1
++    mov     t1d, t2d
++    shr     t1d, 1
++    add     t1d, t0d                   ; lev_val
++    and     t2d, 1
++    neg     t2d                        ; sign
++    mov     t0d, t1d
++    xor     t0d, t2d
++    sub     t0d, t2d
++    mov     [rsp + 80], t0w            ; slev_a
++    cmp     t1d, 9
++    mov     t0d, 9
++    cmova   t1d, t0d
++    lea     t0q, [rel prores_lev_cb_tbl]
++    movzx   lcbad, word [t0q + t1q*2]
++    mov     t2d, [rsp + 84]
++    jmp     .after_lev_a
++
++.esc_lev_b:
++    cmp     vbd, 32
++    jae     .esc_lev_b_ok
++    mov     t0d, [ptrbq]
++    bswap   t0d
++    mov     t1d, 32
++    sub     t1d, vbd
++    shlx    t0q, t0q, t1q
++    or      bbbq, t0q
++    add     ptrbq, 4
++    add     vbd, 32
++.esc_lev_b_ok:
++    mov     t0q, bbbq
++    shr     t0q, 32
++    or      t0d, 1
++    bsr     t0d, t0d
++    mov     t1d, lcbbd
++    shr     t1d, 5                     ; lev_cb_b << 5
++    add     t0d, t1d
++    mov     t1q, [rsp + 72]            ; lev_q_lut
++    movzx   t0d, word [t1q + t0q*2]
++    mov     t1d, t0d
++    and     t1d, 0xFF
++    test    t1d, t1d
++    jz      .error
++    mov     t2d, 63
++    sub     t2d, t1d
++    shrx    t2q, bbbq, t2q             ; raw = [cw | sign]
++    inc     t1d
++    shlx    bbbq, bbbq, t1q
++    sub     vbd, t1d
++    shr     t0d, 8
++    movsx   t0d, t0b                   ; bias + 1
++    mov     t1d, t2d
++    shr     t1d, 1
++    add     t1d, t0d                   ; lev_val
++    and     t2d, 1
++    neg     t2d                        ; sign
++    mov     t0d, t1d
++    xor     t0d, t2d
++    sub     t0d, t2d                   ; slev_b
++    cmp     t1d, 9
++    mov     t2d, 9
++    cmova   t1d, t2d
++    lea     t2q, [rel prores_lev_cb_tbl]
++    movzx   lcbbd, word [t2q + t1q*2]
++    mov     t2d, t0d                   ; slev_b in t2w
++    jmp     .do_stores
++
++.done:
++    mov     t0q, [rsp + 0]
++    mov     [t0q + 0], ptraq
++    mov     [t0q + 16], ptrbq
++    mov     [t0q + 32], bbaq
++    mov     [t0q + 40], bbbq
++    mov     [t0q + 104], vad
++    mov     [t0q + 108], vbd
++    mov     [t0q + 112], posad
++    mov     [t0q + 116], posbd
++    shr     rcbad, 8
++    shr     lcbad, 10
++    shr     rcbbd, 8
++    shr     lcbbd, 10
++    mov     [t0q + 120], rcbad
++    mov     [t0q + 124], lcbad
++    mov     [t0q + 128], rcbbd
++    mov     [t0q + 132], lcbbd
++    xor     eax, eax
++    RET
++
++.error:
++    mov     eax, -1
++    RET
++%endmacro
++
++PRORES_AC_DUAL_FN 5
++PRORES_AC_DUAL_FN 4
+ %endif
+ 
+ %endif
+diff --git a/libavcodec/x86/proresdsp_init.c b/libavcodec/x86/proresdsp_init.c
+index 13b2e28775..a26cd0da9d 100644
+--- a/libavcodec/x86/proresdsp_init.c
++++ b/libavcodec/x86/proresdsp_init.c
+@@ -33,6 +33,10 @@ void ff_prores_idct_put2_10_avx2(uint16_t *dst0, uint16_t *dst1, ptrdiff_t lines
+                                  int16_t *block, const int16_t *qmat);
+ void ff_prores_idct_put_12_avx2(uint16_t *dst, ptrdiff_t linesize,
+                                 int16_t *block, const int16_t *qmat);
++void ff_prores_idct_put2_12_avx2(uint16_t *dst0, uint16_t *dst1, ptrdiff_t linesize,
++                                 int16_t *block, const int16_t *qmat);
++int  ff_prores_decode_ac_dual5_avx2_bmi2(ProresAcDualState *st);
++int  ff_prores_decode_ac_dual4_avx2_bmi2(ProresAcDualState *st);
+ 
+ av_cold void ff_proresdsp_init_x86(ProresDSPContext *dsp, int bits_per_raw_sample)
+ {
+@@ -57,7 +61,13 @@ av_cold void ff_proresdsp_init_x86(ProresDSPContext *dsp, int bits_per_raw_sampl
+         if (EXTERNAL_AVX2(cpu_flags)) {
+             dsp->idct_permutation_type = FF_IDCT_PERM_TRANSPOSE;
+             dsp->idct_put = ff_prores_idct_put_12_avx2;
++            dsp->idct_put2 = ff_prores_idct_put2_12_avx2;
+         }
+     }
++
++    if (EXTERNAL_AVX2_FAST(cpu_flags) && (cpu_flags & AV_CPU_FLAG_BMI2)) {
++        dsp->decode_ac_dual5 = ff_prores_decode_ac_dual5_avx2_bmi2;
++        dsp->decode_ac_dual4 = ff_prores_decode_ac_dual4_avx2_bmi2;
++    }
+ #endif /* ARCH_X86_64 */
+ }

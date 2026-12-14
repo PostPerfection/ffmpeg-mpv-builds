@@ -1,6 +1,6 @@
 # ffmpeg-mpv-builds
 
-LGPL builds of FFmpeg n8.1.3 and libmpv v0.41.0 (with libplacebo v7.360.1) for Linux x86_64, macOS arm64 and Windows x86_64. postkit, guikit, dcpwizard and imfwizard load them in the same process as a closed-source GPU plugin, so nothing GPL may end up in an archive.
+LGPL builds of FFmpeg release/9.1 with the patches in `patches/ffmpeg`, and libmpv v0.41.0 (with libplacebo v7.360.1) for Linux x86_64, macOS arm64 and Windows x86_64. postkit, guikit, dcpwizard and imfwizard load them in the same process as a closed-source GPU plugin, so nothing GPL may end up in an archive.
 
 ## Licence position
 
@@ -35,6 +35,7 @@ macOS needs Homebrew and Python 3. Windows needs an MSYS2 UCRT64 shell and Visua
 
 ## Notes
 
+- `patches/ffmpeg` holds the library commits of [deckard-ffmpeg](https://github.com/timsoret/deckard-ffmpeg) tag `deckard-9.1-p2.4`: AVX2 swscale and ProRes kernels, faster mov and matroska index loading and cold open, libdav1d frame skipping, and D3D11VA pool changes. Its MSVC build, benchmark, CI and docs commits are left out. `fetch` applies them with `git apply` and writes `FFMPEG_VERSION` to `FF_VERSION`, which `ffbuild/version.sh` reads before `git describe`.
 - The Linux archive is built on Ubuntu 24.04 and needs glibc 2.38 or newer.
 - On Linux the archive carries FFmpeg, mpv, libplacebo, libdisplay-info and LuaJIT, with `$ORIGIN` rpaths. libplacebo and libdisplay-info change soname between distros, and LuaJIT is not installed by default everywhere. Everything else comes from the system and has a stable soname.
 - mpv is built with LuaJIT because the apps set `osc=no`, and mpv only knows that option with Lua.

@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Mon, 14 Dec 2026 00:52:07 +0000
+Subject: [PATCH 11/14] avcodec/dxva2,avformat/utils: adaptive E_PENDING
+ backoff and lazy packet pool arming
+
+- avcodec/dxva2.c: yield via SwitchToThread() on the first 4 E_PENDING retries before stepping up to 150 us and 500 us Win10 high-resolution waitable timers, eliminating 500 us timer oversleep when NVDEC is microseconds from completing while keeping near-zero CPU burn on prolonged stalls.
+- avformat/avio_internal.h,utils.c: defer AVBufferPool creation in append_packet_chunked() until the 2nd large (>=1 MiB) packet so 1-packet open/find_stream_info probes pay zero pool setup or 25% over-allocation overhead.
+
+(cherry picked from commit e91531d5e4467c923540ecfc992589071def358f)
+---
+ libavcodec/dxva2.c          | 19 +++++++++++++------
+ libavformat/avio_internal.h |  1 +
+ libavformat/utils.c         | 38 +++++++++++++++++++++----------------
+ 3 files changed, 36 insertions(+), 22 deletions(-)
+
+diff --git a/libavcodec/dxva2.c b/libavcodec/dxva2.c
+index faba464a1c..4b05c6242d 100644
+--- a/libavcodec/dxva2.c
++++ b/libavcodec/dxva2.c
+@@ -802,9 +802,16 @@ int ff_dxva2_decode_uninit(AVCodecContext *avctx)
+ #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+ #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+ #endif
+-/* Adaptive E_PENDING wait using Win10 high-resolution timer (0.5 ms) instead of Sleep(2). */
+-static void dxva2_wait_pending(FFDXVASharedContext *sctx)
++/* Adaptive E_PENDING wait: yield immediately on first retries to avoid
++ * oversleeping when the hardware decoder is microseconds from completing,
++ * then step up to a Win10 high-resolution waitable timer (150 us -> 500 us)
++ * instead of Win32 Sleep(2) (~15.6 ms timer quantum). */
++static void dxva2_wait_pending(FFDXVASharedContext *sctx, int runs)
+ {
++    if (runs <= 4) {
++        SwitchToThread();
++        return;
++    }
+     if (sctx) {
+         if (!sctx->wait_timer_init) {
+             sctx->wait_timer_init = 1;
+@@ -814,7 +821,7 @@ static void dxva2_wait_pending(FFDXVASharedContext *sctx)
+         }
+         if (sctx->wait_timer) {
+             LARGE_INTEGER due;
+-            due.QuadPart = -5000LL; /* 500 us */
++            due.QuadPart = (runs <= 8) ? -1500LL : -5000LL; /* 150 us -> 500 us */
+             if (SetWaitableTimer(sctx->wait_timer, &due, 0, NULL, NULL, FALSE)) {
+                 WaitForSingleObject(sctx->wait_timer, 5);
+                 return;
+@@ -824,7 +831,7 @@ static void dxva2_wait_pending(FFDXVASharedContext *sctx)
+     av_usleep(1000);
+ }
+ #else
+-static void dxva2_wait_pending(FFDXVASharedContext *sctx)
++static void dxva2_wait_pending(FFDXVASharedContext *sctx, int runs)
+ {
+     av_usleep(2000);
+ }
+@@ -1037,10 +1044,10 @@ int ff_dxva2_common_end_frame(AVCodecContext *avctx, AVFrame *frame,
+                                                  get_surface(avctx, frame),
+                                                  NULL);
+ #endif
+-        if (hr != E_PENDING || ++runs > 200)
++        if (hr != E_PENDING || ++runs > 400)
+             break;
+         ff_dxva2_unlock(avctx);
+-        dxva2_wait_pending(avctx->hwaccel_context ? NULL : sctx);
++        dxva2_wait_pending(avctx->hwaccel_context ? NULL : sctx, runs);
+     } while(1);
+ 
+     if (FAILED(hr)) {
+diff --git a/libavformat/avio_internal.h b/libavformat/avio_internal.h
+index a988f7a6d3..dc52fcce81 100644
+--- a/libavformat/avio_internal.h
++++ b/libavformat/avio_internal.h
+@@ -87,6 +87,7 @@ typedef struct FFIOContext {
+     AVBufferPool *pkt_pool;
+     size_t        pkt_pool_size;
+     uint8_t       heap_allocated;
++    uint8_t       pkt_pool_armed;
+ } FFIOContext;
+ 
+ static av_always_inline FFIOContext *ffiocontext(AVIOContext *ctx)
+diff --git a/libavformat/utils.c b/libavformat/utils.c
+index a48e94406b..af4fcf4076 100644
+--- a/libavformat/utils.c
++++ b/libavformat/utils.c
+@@ -80,22 +80,28 @@ static int append_packet_chunked(AVIOContext *s, AVPacket *pkt, int size)
+             int pooled = 0;
+             if (ffio->heap_allocated && !pkt->buf && read_size == size &&
+                 read_size >= (1 << 20) && read_size <= (32 << 20)) {
+-                size_t needed = (size_t)read_size + AV_INPUT_BUFFER_PADDING_SIZE;
+-                if (!ffio->pkt_pool || ffio->pkt_pool_size < needed) {
+-                    size_t alloc_sz = needed + (needed >> 2);
+-                    alloc_sz = (alloc_sz + ((1 << 20) - 1)) & ~((size_t)(1 << 20) - 1);
+-                    av_buffer_pool_uninit(&ffio->pkt_pool);
+-                    ffio->pkt_pool      = av_buffer_pool_init(alloc_sz, av_buffer_alloc);
+-                    ffio->pkt_pool_size = ffio->pkt_pool ? alloc_sz : 0;
+-                }
+-                if (ffio->pkt_pool) {
+-                    AVBufferRef *buf = av_buffer_pool_get(ffio->pkt_pool);
+-                    if (buf) {
+-                        pkt->buf  = buf;
+-                        pkt->data = buf->data;
+-                        pkt->size = read_size;
+-                        memset(pkt->data + read_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+-                        pooled = 1;
++                if (!ffio->pkt_pool_armed) {
++                    /* Defer pool creation until a 2nd large packet so 1-packet
++                     * open/find_stream_info probes pay zero pool setup cost. */
++                    ffio->pkt_pool_armed = 1;
++                } else {
++                    size_t needed = (size_t)read_size + AV_INPUT_BUFFER_PADDING_SIZE;
++                    if (!ffio->pkt_pool || ffio->pkt_pool_size < needed) {
++                        size_t alloc_sz = needed + (needed >> 2);
++                        alloc_sz = (alloc_sz + ((1 << 20) - 1)) & ~((size_t)(1 << 20) - 1);
++                        av_buffer_pool_uninit(&ffio->pkt_pool);
++                        ffio->pkt_pool      = av_buffer_pool_init(alloc_sz, av_buffer_alloc);
++                        ffio->pkt_pool_size = ffio->pkt_pool ? alloc_sz : 0;
++                    }
++                    if (ffio->pkt_pool) {
++                        AVBufferRef *buf = av_buffer_pool_get(ffio->pkt_pool);
++                        if (buf) {
++                            pkt->buf  = buf;
++                            pkt->data = buf->data;
++                            pkt->size = read_size;
++                            memset(pkt->data + read_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
++                            pooled = 1;
++                        }
+                     }
+                 }
+             }

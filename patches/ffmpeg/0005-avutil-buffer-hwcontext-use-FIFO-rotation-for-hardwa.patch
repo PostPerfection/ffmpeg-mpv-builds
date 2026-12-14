@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Sun, 13 Dec 2026 21:27:09 +0000
+Subject: [PATCH 05/14] avutil/buffer,hwcontext: use FIFO rotation for hardware
+ frame pools
+
+AVBufferPool defaults to LIFO reuse, which is ideal for CPU cache
+locality on RAM buffers but counterproductive for asynchronous GPU
+hardware decode surface pools (D3D11VA/DXVA2/D3D12VA/VAAPI/CUDA/Vulkan):
+releasing a just-submitted surface pushes it onto the head of the stack
+so the very next frame immediately re-acquires the hottest in-flight GPU
+surface while idle surfaces sit untouched at the bottom.
+
+Add an internal ff_buffer_pool_set_fifo() helper enabled in
+av_hwframe_ctx_init() for hardware frame pools (preserving LIFO for CPU
+RAM pools and keeping zero public ABI changes). Also scrub a test clip
+filename from DECKARD.md.
+
+(cherry picked from commit f9b7490dfe5c65b6a38dbf1254980ba88d3bbf82)
+---
+ libavutil/buffer.c          | 32 ++++++++++++++++++++++++++++++--
+ libavutil/buffer_internal.h |  4 ++++
+ libavutil/hwcontext.c       |  3 +++
+ 3 files changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/libavutil/buffer.c b/libavutil/buffer.c
+index 22d8404c5a..1ae1065ca8 100644
+--- a/libavutil/buffer.c
++++ b/libavutil/buffer.c
+@@ -311,6 +311,23 @@ static void buffer_pool_flush(AVBufferPool *pool)
+         buf->free(buf->opaque, buf->data);
+         av_freep(&buf);
+     }
++    pool->pool_tail = NULL;
++}
++
++void ff_buffer_pool_set_fifo(AVBufferPool *pool)
++{
++    BufferPoolEntry *tail;
++
++    if (!pool)
++        return;
++
++    ff_mutex_lock(&pool->mutex);
++    pool->fifo = 1;
++    tail = pool->pool;
++    while (tail && tail->next)
++        tail = tail->next;
++    pool->pool_tail = tail;
++    ff_mutex_unlock(&pool->mutex);
+ }
+ 
+ /*
+@@ -354,8 +371,17 @@ static void pool_release_buffer(void *opaque, uint8_t *data)
+         FF_ASAN_POISON(buf->data, pool->size);
+ 
+     ff_mutex_lock(&pool->mutex);
+-    buf->next = pool->pool;
+-    pool->pool = buf;
++    if (pool->fifo) {
++        buf->next = NULL;
++        if (pool->pool_tail)
++            pool->pool_tail->next = buf;
++        else
++            pool->pool = buf;
++        pool->pool_tail = buf;
++    } else {
++        buf->next = pool->pool;
++        pool->pool = buf;
++    }
+     ff_mutex_unlock(&pool->mutex);
+ 
+     if (atomic_fetch_sub_explicit(&pool->refcount, 1, memory_order_acq_rel) == 1)
+@@ -406,6 +432,8 @@ AVBufferRef *av_buffer_pool_get(AVBufferPool *pool)
+                             pool_release_buffer, buf, 0);
+         if (ret) {
+             pool->pool = buf->next;
++            if (!pool->pool)
++                pool->pool_tail = NULL;
+             buf->next = NULL;
+             buf->buffer.flags_internal |= BUFFER_FLAG_NO_FREE;
+             if (buf->free == av_buffer_default_free) {
+diff --git a/libavutil/buffer_internal.h b/libavutil/buffer_internal.h
+index adb916aaa2..11b5275b8d 100644
+--- a/libavutil/buffer_internal.h
++++ b/libavutil/buffer_internal.h
+@@ -88,6 +88,8 @@ typedef struct BufferPoolEntry {
+ struct AVBufferPool {
+     AVMutex mutex;
+     BufferPoolEntry *pool;
++    BufferPoolEntry *pool_tail;
++    int fifo;
+ 
+     /*
+      * This is used to track when the pool is to be freed.
+@@ -107,4 +109,6 @@ struct AVBufferPool {
+     void         (*pool_free)(void *opaque);
+ };
+ 
++void ff_buffer_pool_set_fifo(AVBufferPool *pool);
++
+ #endif /* AVUTIL_BUFFER_INTERNAL_H */
+diff --git a/libavutil/hwcontext.c b/libavutil/hwcontext.c
+index 297cc5dd85..3d54260ac0 100644
+--- a/libavutil/hwcontext.c
++++ b/libavutil/hwcontext.c
+@@ -20,6 +20,7 @@
+ 
+ #include "avassert.h"
+ #include "buffer.h"
++#include "buffer_internal.h"
+ #include "common.h"
+ #include "frame_internal.h"
+ #include "hwcontext.h"
+@@ -382,6 +383,8 @@ int av_hwframe_ctx_init(AVBufferRef *ref)
+ 
+     if (ctxi->pool_internal && !ctx->pool)
+         ctx->pool = ctxi->pool_internal;
++    if (ctx->pool)
++        ff_buffer_pool_set_fifo(ctx->pool);
+ 
+     /* preallocate the frames in the pool, if requested */
+     if (ctx->initial_pool_size > 0) {

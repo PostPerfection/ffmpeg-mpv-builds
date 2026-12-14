@@ -1,12 +1,12 @@
 # soname	licence	why it is allowed
 # for Homebrew dylibs the licence is the formula's license field, compared verbatim
-libavcodec.62.dylib	LGPL-2.1-or-later	built here from FFmpeg without --enable-gpl, --enable-version3 or --enable-nonfree, the smoke test reads avcodec_license()
-libavdevice.62.dylib	LGPL-2.1-or-later	built here from FFmpeg, same configure line as libavcodec
-libavfilter.11.dylib	LGPL-2.1-or-later	built here from FFmpeg, same configure line as libavcodec
-libavformat.62.dylib	LGPL-2.1-or-later	built here from FFmpeg, same configure line as libavcodec
-libavutil.60.dylib	LGPL-2.1-or-later	built here from FFmpeg, same configure line as libavcodec
-libswresample.6.dylib	LGPL-2.1-or-later	built here from FFmpeg, same configure line as libavcodec
-libswscale.9.dylib	LGPL-2.1-or-later	built here from FFmpeg, same configure line as libavcodec
+libavcodec.63.dylib	LGPL-2.1-or-later	built here from FFmpeg without --enable-gpl, --enable-version3 or --enable-nonfree, the smoke test reads avcodec_license()
+libavdevice.63.dylib	LGPL-2.1-or-later	built here from FFmpeg, same configure line as libavcodec
+libavfilter.12.dylib	LGPL-2.1-or-later	built here from FFmpeg, same configure line as libavcodec
+libavformat.63.dylib	LGPL-2.1-or-later	built here from FFmpeg, same configure line as libavcodec
+libavutil.61.dylib	LGPL-2.1-or-later	built here from FFmpeg, same configure line as libavcodec
+libswresample.7.dylib	LGPL-2.1-or-later	built here from FFmpeg, same configure line as libavcodec
+libswscale.10.dylib	LGPL-2.1-or-later	built here from FFmpeg, same configure line as libavcodec
 libmpv.2.dylib	LGPL-2.1-or-later	built here from mpv with -Dgpl=false and every optional feature off unless listed, the smoke test reads mpv-configuration
 libplacebo.360.dylib	LGPL-2.1-or-later	built here from libplacebo
 libdav1d.7.dylib	BSD-2-Clause	AV1 decoder for FFmpeg

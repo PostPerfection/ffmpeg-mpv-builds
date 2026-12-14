@@ -2,8 +2,9 @@
 # usage: build.sh [step...], steps: deps fetch libdisplay_info libplacebo ffmpeg_configure ffmpeg_build mpv_configure mpv_build stage licences smoke package sources, default runs deps to package
 set -euo pipefail
 
-FFMPEG_TAG=n8.1.3
-FFMPEG_COMMIT=1041abdc962f4cc4f394aa8de9dc5236c0c3b9e7
+# FFmpeg release/9.1
+FFMPEG_COMMIT=6a99270c64693cc15df80e2fc8ce6b1628a954b5
+FFMPEG_VERSION=n9.1-36-g6a99270c64-deckard-p2.4
 MPV_TAG=v0.41.0
 MPV_COMMIT=41f6a645068483470267271e1d09966ca3b9f413
 LIBPLACEBO_TAG=v7.360.1
@@ -112,9 +113,27 @@ clone_pinned() {
     fi
 }
 
+fetch_ffmpeg() {
+    local directory="$SOURCES/ffmpeg"
+    if [ ! -d "$directory" ]; then
+        git init -q "$directory"
+        git -C "$directory" fetch -q --depth 1 "$FFMPEG_URL" "$FFMPEG_COMMIT"
+        git -C "$directory" -c advice.detachedHead=false checkout -q FETCH_HEAD
+        git -C "$directory" apply "$ROOT"/patches/ffmpeg/*.patch
+        # ffbuild/version.sh reads FF_VERSION before git describe
+        printf '%s\n' "$FFMPEG_VERSION" > "$directory/FF_VERSION"
+    fi
+    local head
+    head="$(git -C "$directory" rev-parse HEAD)"
+    if [ "$head" != "$FFMPEG_COMMIT" ]; then
+        echo "build.sh: $directory is at $head, the pin is $FFMPEG_COMMIT" >&2
+        exit 1
+    fi
+}
+
 fetch() {
     mkdir -p "$SOURCES"
-    clone_pinned "$FFMPEG_URL" "$FFMPEG_TAG" "$FFMPEG_COMMIT" "$SOURCES/ffmpeg"
+    fetch_ffmpeg
     clone_pinned "$MPV_URL" "$MPV_TAG" "$MPV_COMMIT" "$SOURCES/mpv"
     clone_pinned "$LIBPLACEBO_URL" "$LIBPLACEBO_TAG" "$LIBPLACEBO_COMMIT" "$SOURCES/libplacebo"
     git -C "$SOURCES/libplacebo" submodule update --init --depth 1 "${LIBPLACEBO_SUBMODULES[@]}"
@@ -321,7 +340,7 @@ licences() {
         --allow-list "$ROOT/allow-list/$PLATFORM.tsv"
         --configure-lines "$CONFIGURE_LINES"
         --lgpl-text "$SOURCES/ffmpeg/COPYING.LGPLv2.1"
-        --component "ffmpeg=$FFMPEG_TAG" --component "mpv=$MPV_TAG"
+        --component "ffmpeg=$FFMPEG_VERSION" --component "mpv=$MPV_TAG"
         --component "libplacebo=$LIBPLACEBO_TAG" --component "libdisplay-info=$LIBDISPLAY_INFO_TAG"
     )
     arguments+=(--origins "$BUNDLE_ORIGINS")
@@ -331,7 +350,7 @@ licences() {
 }
 
 smoke() {
-    licence_python "$ROOT/smoke_test.py" "$STAGE" "$FFMPEG_TAG" "$MPV_TAG"
+    licence_python "$ROOT/smoke_test.py" "$STAGE" "$FFMPEG_VERSION" "$MPV_TAG"
 }
 
 package() {
@@ -360,7 +379,7 @@ source_tarball() {
 sources() {
     rm -rf "$WORK/sources"
     mkdir -p "$WORK/sources" "$DIST"
-    source_tarball "ffmpeg-$FFMPEG_TAG" "$SOURCES/ffmpeg"
+    source_tarball "ffmpeg-$FFMPEG_VERSION" "$SOURCES/ffmpeg"
     source_tarball "mpv-$MPV_TAG" "$SOURCES/mpv"
     source_tarball "libplacebo-$LIBPLACEBO_TAG" "$SOURCES/libplacebo"
     source_tarball "libdisplay-info-$LIBDISPLAY_INFO_TAG" "$SOURCES/libdisplay-info"

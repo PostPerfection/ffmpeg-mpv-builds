@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Sun, 13 Dec 2026 18:05:59 +0000
+Subject: [PATCH 03/14] avcodec/h264dec,dxva2,hwcontext_d3d11va: cut seek flush
+ churn and E_PENDING stalls
+
+- avcodec/h264dec,h264_slice: keep context_initialized and preallocated tables/pools across avcodec_flush_buffers when geometry/pix_fmt stay unchanged (matching hevc_decode_flush); skip unused SW MB/ER table/DSP setup and refstruct pools when hwaccel is active unless enc-params/MV export is requested
+- avcodec/dxva2: replace coarse av_usleep(2000) (Win32 Sleep(2) 15.6 ms scheduler stall) on DecoderBeginFrame E_PENDING with high-resolution 0.5 ms waitable timer
+- avutil/hwcontext_d3d11va: fix device_hwctx->unlock leak when staging texture allocation fails
+
+(cherry picked from commit 303a1265910c8a7f09e519daab95ed3dd8537dff)
+---
+ libavcodec/dxva2.c            | 44 ++++++++++++++++-
+ libavcodec/dxva2_internal.h   |  5 ++
+ libavcodec/h264_slice.c       | 91 ++++++++++++++++++++---------------
+ libavcodec/h264dec.c          |  5 +-
+ libavutil/hwcontext_d3d11va.c |  4 +-
+ 5 files changed, 104 insertions(+), 45 deletions(-)
+
+diff --git a/libavcodec/dxva2.c b/libavcodec/dxva2.c
+index 6919d52680..faba464a1c 100644
+--- a/libavcodec/dxva2.c
++++ b/libavcodec/dxva2.c
+@@ -787,9 +787,49 @@ int ff_dxva2_decode_uninit(AVCodecContext *avctx)
+         IDirectXVideoDecoderService_Release(sctx->dxva2_service);
+ #endif
+ 
++#ifdef _WIN32
++    if (sctx->wait_timer) {
++        CloseHandle(sctx->wait_timer);
++        sctx->wait_timer = NULL;
++    }
++    sctx->wait_timer_init = 0;
++#endif
++
+     return 0;
+ }
+ 
++#ifdef _WIN32
++#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
++#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
++#endif
++/* Adaptive E_PENDING wait using Win10 high-resolution timer (0.5 ms) instead of Sleep(2). */
++static void dxva2_wait_pending(FFDXVASharedContext *sctx)
++{
++    if (sctx) {
++        if (!sctx->wait_timer_init) {
++            sctx->wait_timer_init = 1;
++            sctx->wait_timer = CreateWaitableTimerExW(NULL, NULL,
++                                                      CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++                                                      TIMER_ALL_ACCESS);
++        }
++        if (sctx->wait_timer) {
++            LARGE_INTEGER due;
++            due.QuadPart = -5000LL; /* 500 us */
++            if (SetWaitableTimer(sctx->wait_timer, &due, 0, NULL, NULL, FALSE)) {
++                WaitForSingleObject(sctx->wait_timer, 5);
++                return;
++            }
++        }
++    }
++    av_usleep(1000);
++}
++#else
++static void dxva2_wait_pending(FFDXVASharedContext *sctx)
++{
++    av_usleep(2000);
++}
++#endif
++
+ static void *get_surface(const AVCodecContext *avctx, const AVFrame *frame)
+ {
+ #if CONFIG_D3D11VA
+@@ -997,10 +1037,10 @@ int ff_dxva2_common_end_frame(AVCodecContext *avctx, AVFrame *frame,
+                                                  get_surface(avctx, frame),
+                                                  NULL);
+ #endif
+-        if (hr != E_PENDING || ++runs > 50)
++        if (hr != E_PENDING || ++runs > 200)
+             break;
+         ff_dxva2_unlock(avctx);
+-        av_usleep(2000);
++        dxva2_wait_pending(avctx->hwaccel_context ? NULL : sctx);
+     } while(1);
+ 
+     if (FAILED(hr)) {
+diff --git a/libavcodec/dxva2_internal.h b/libavcodec/dxva2_internal.h
+index 31826b073f..e2743e56cf 100644
+--- a/libavcodec/dxva2_internal.h
++++ b/libavcodec/dxva2_internal.h
+@@ -102,6 +102,11 @@ typedef struct FFDXVASharedContext {
+     ID3D11Texture2D                *d3d11_texture;
+ #endif
+ 
++#ifdef _WIN32
++    HANDLE                          wait_timer;
++    int                             wait_timer_init;
++#endif
++
+ #if CONFIG_DXVA2
+     IDirectXVideoDecoder           *dxva2_decoder;
+     IDirectXVideoDecoderService    *dxva2_service;
+diff --git a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
+index 7634121502..9141a50073 100644
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -238,27 +238,31 @@ static int alloc_picture(H264Context *h, H264Picture *pic)
+         }
+     }
+ 
+-    if (!h->qscale_table_pool) {
+-        ret = init_table_pools(h);
+-        if (ret < 0)
+-            goto fail;
+-    }
++    if (!h->avctx->hwaccel ||
++        (h->avctx->export_side_data & (AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS |
++                                       AV_CODEC_EXPORT_DATA_MVS))) {
++        if (!h->qscale_table_pool) {
++            ret = init_table_pools(h);
++            if (ret < 0)
++                goto fail;
++        }
+ 
+-    pic->qscale_table_base = av_refstruct_pool_get(h->qscale_table_pool);
+-    pic->mb_type_base      = av_refstruct_pool_get(h->mb_type_pool);
+-    if (!pic->qscale_table_base || !pic->mb_type_base)
+-        goto fail;
++        pic->qscale_table_base = av_refstruct_pool_get(h->qscale_table_pool);
++        pic->mb_type_base      = av_refstruct_pool_get(h->mb_type_pool);
++        if (!pic->qscale_table_base || !pic->mb_type_base)
++            goto fail;
+ 
+-    pic->mb_type      = pic->mb_type_base + 2 * h->mb_stride + 1;
+-    pic->qscale_table = pic->qscale_table_base + 2 * h->mb_stride + 1;
++        pic->mb_type      = pic->mb_type_base + 2 * h->mb_stride + 1;
++        pic->qscale_table = pic->qscale_table_base + 2 * h->mb_stride + 1;
+ 
+-    for (i = 0; i < 2; i++) {
+-        pic->motion_val_base[i] = av_refstruct_pool_get(h->motion_val_pool);
+-        pic->ref_index[i]       = av_refstruct_pool_get(h->ref_index_pool);
+-        if (!pic->motion_val_base[i] || !pic->ref_index[i])
+-            goto fail;
++        for (i = 0; i < 2; i++) {
++            pic->motion_val_base[i] = av_refstruct_pool_get(h->motion_val_pool);
++            pic->ref_index[i]       = av_refstruct_pool_get(h->ref_index_pool);
++            if (!pic->motion_val_base[i] || !pic->ref_index[i])
++                goto fail;
+ 
+-        pic->motion_val[i] = pic->motion_val_base[i] + 4;
++            pic->motion_val[i] = pic->motion_val_base[i] + 4;
++        }
+     }
+ 
+     pic->pps = av_refstruct_ref_c(h->ps.pps);
+@@ -557,7 +561,7 @@ static int h264_frame_start(H264Context *h)
+         h->slice_ctx[i].uvlinesize = h->cur_pic_ptr->f->linesize[1];
+     }
+ 
+-    if (CONFIG_ERROR_RESILIENCE && h->enable_er) {
++    if (CONFIG_ERROR_RESILIENCE && h->enable_er && !h->avctx->hwaccel && h->er.error_status_table) {
+         ff_er_frame_start(&h->er);
+         ff_h264_set_erpic(&h->er.last_pic, NULL);
+         ff_h264_set_erpic(&h->er.next_pic, NULL);
+@@ -1103,10 +1107,12 @@ static int h264_slice_header_init(H264Context *h)
+     h->prev_interlaced_frame = 1;
+ 
+     init_scan_tables(h);
+-    ret = ff_h264_alloc_tables(h);
+-    if (ret < 0) {
+-        av_log(h->avctx, AV_LOG_ERROR, "Could not allocate memory\n");
+-        goto fail;
++    if (!h->avctx->hwaccel) {
++        ret = ff_h264_alloc_tables(h);
++        if (ret < 0) {
++            av_log(h->avctx, AV_LOG_ERROR, "Could not allocate memory\n");
++            goto fail;
++        }
+     }
+ 
+     if (sps->bit_depth_luma < 8 || sps->bit_depth_luma > 14 ||
+@@ -1125,13 +1131,15 @@ static int h264_slice_header_init(H264Context *h)
+     h->chroma_format_idc          = sps->chroma_format_idc;
+     h->bit_depth_luma             = sps->bit_depth_luma;
+ 
+-    ff_h264dsp_init(&h->h264dsp, sps->bit_depth_luma,
+-                    sps->chroma_format_idc);
+-    ff_h264chroma_init(&h->h264chroma, sps->bit_depth_chroma);
+-    ff_h264qpel_init(&h->h264qpel, sps->bit_depth_luma);
+-    ff_h264_pred_init(&h->hpc, AV_CODEC_ID_H264, sps->bit_depth_luma,
+-                      sps->chroma_format_idc);
+-    ff_videodsp_init(&h->vdsp, sps->bit_depth_luma);
++    if (!h->avctx->hwaccel) {
++        ff_h264dsp_init(&h->h264dsp, sps->bit_depth_luma,
++                        sps->chroma_format_idc);
++        ff_h264chroma_init(&h->h264chroma, sps->bit_depth_chroma);
++        ff_h264qpel_init(&h->h264qpel, sps->bit_depth_luma);
++        ff_h264_pred_init(&h->hpc, AV_CODEC_ID_H264, sps->bit_depth_luma,
++                          sps->chroma_format_idc);
++        ff_videodsp_init(&h->vdsp, sps->bit_depth_luma);
++    }
+ 
+     if (!HAVE_THREADS || !(h->avctx->active_thread_type & FF_THREAD_SLICE)) {
+         ff_h264_slice_context_init(h, &h->slice_ctx[0]);
+@@ -1140,9 +1148,11 @@ static int h264_slice_header_init(H264Context *h)
+             H264SliceContext *sl = &h->slice_ctx[i];
+ 
+             sl->h264               = h;
+-            sl->intra4x4_pred_mode = h->intra4x4_pred_mode + i * 8 * 2 * h->mb_stride;
+-            sl->mvd_table[0]       = h->mvd_table[0]       + i * 8 * 2 * h->mb_stride;
+-            sl->mvd_table[1]       = h->mvd_table[1]       + i * 8 * 2 * h->mb_stride;
++            if (h->intra4x4_pred_mode) {
++                sl->intra4x4_pred_mode = h->intra4x4_pred_mode + i * 8 * 2 * h->mb_stride;
++                sl->mvd_table[0]       = h->mvd_table[0]       + i * 8 * 2 * h->mb_stride;
++                sl->mvd_table[1]       = h->mvd_table[1]       + i * 8 * 2 * h->mb_stride;
++            }
+ 
+             ff_h264_slice_context_init(h, sl);
+         }
+@@ -1212,7 +1222,8 @@ static int h264_init_ps(H264Context *h, const H264SliceContext *sl, int first_sl
+         h264_export_sps_params(h, sps, &needs_reinit);
+     h->avctx->chroma_sample_location = sps->vui.chroma_location;
+ 
+-    if (!h->context_initialized || must_reinit || needs_reinit) {
++    if (!h->context_initialized || must_reinit || needs_reinit ||
++        (!h->avctx->hwaccel && !h->slice_table_base)) {
+         int flush_changes = h->context_initialized;
+         h->context_initialized = 0;
+         if (sl != h->slice_ctx) {
+@@ -1717,12 +1728,14 @@ static int h264_field_start(H264Context *h, const H264SliceContext *sl,
+     }
+     /* Some macroblocks can be accessed before they're available in case
+     * of lost slices, MBAFF or threading. */
+-    if (FIELD_PICTURE(h)) {
+-        for(i = (h->picture_structure == PICT_BOTTOM_FIELD); i<h->mb_height; i++)
+-            memset(h->slice_table + i*h->mb_stride, -1, (h->mb_stride - (i+1==h->mb_height)) * sizeof(*h->slice_table));
+-    } else {
+-        memset(h->slice_table, -1,
+-            (h->mb_height * h->mb_stride - 1) * sizeof(*h->slice_table));
++    if (h->slice_table) {
++        if (FIELD_PICTURE(h)) {
++            for(i = (h->picture_structure == PICT_BOTTOM_FIELD); i<h->mb_height; i++)
++                memset(h->slice_table + i*h->mb_stride, -1, (h->mb_stride - (i+1==h->mb_height)) * sizeof(*h->slice_table));
++        } else {
++            memset(h->slice_table, -1,
++                (h->mb_height * h->mb_stride - 1) * sizeof(*h->slice_table));
++        }
+     }
+ 
+     ret = ff_h264_init_poc(h->cur_pic_ptr->field_poc, &h->cur_pic_ptr->poc,
+diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
+index 09af1584a4..5208ed11e0 100644
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -491,9 +491,7 @@ static av_cold void h264_decode_flush(AVCodecContext *avctx)
+ 
+     h->mb_y = 0;
+     h->non_gray = 0;
+-
+-    ff_h264_free_tables(h);
+-    h->context_initialized = 0;
++    h->nb_slice_ctx_queued = 0;
+ 
+     if (FF_HW_HAS_CB(avctx, flush))
+         FF_HW_SIMPLE_CALL(avctx, flush);
+@@ -864,6 +862,7 @@ end:
+      * causes problems for the first MB line, too.
+      */
+     if (!FIELD_PICTURE(h) && h->current_slice && h->enable_er &&
++        h->er.error_status_table && h->slice_table_base &&
+         !ff_decode_skip_all_pixels(h->avctx)) {
+ 
+         H264SliceContext *sl = h->slice_ctx;
+diff --git a/libavutil/hwcontext_d3d11va.c b/libavutil/hwcontext_d3d11va.c
+index be0523b05b..703df48d38 100644
+--- a/libavutil/hwcontext_d3d11va.c
++++ b/libavutil/hwcontext_d3d11va.c
+@@ -457,8 +457,10 @@ static int d3d11va_transfer_data(AVHWFramesContext *ctx, AVFrame *dst,
+     if (!s->staging_texture) {
+         ID3D11Texture2D_GetDesc((ID3D11Texture2D *)texture, &desc);
+         res = d3d11va_create_staging_texture(ctx, desc.Format);
+-        if (res < 0)
++        if (res < 0) {
++            device_hwctx->unlock(device_hwctx->lock_ctx);
+             return res;
++        }
+     }
+ 
+     staging = (ID3D11Resource *)s->staging_texture;

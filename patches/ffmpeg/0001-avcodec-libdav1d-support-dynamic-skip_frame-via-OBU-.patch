@@ -1,0 +1,491 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Sun, 13 Dec 2026 17:28:24 +0000
+Subject: [PATCH 01/14] avcodec/libdav1d: support dynamic skip_frame via OBU
+ header filtering
+
+Upstream libdav1d only applies AVCodecContext.skip_frame once inside
+libdav1d_init(), ignoring subsequent per-seek AVDISCARD_NONREF (exact
+seek refinement) and AVDISCARD_NONKEY / AVDISCARD_NONINTRA / AVDISCARD_ALL
+transitions during active playback or scrubbing.
+
+Track the active Dav1dSequenceHeader (from extradata and in-band
+AV1_OBU_SEQUENCE_HEADER) plus a bitmask of unshown delayed keyframes, and
+parse each AV1_OBU_FRAME / AV1_OBU_FRAME_HEADER uncompressed header up
+through refresh_frame_flags (AV1 spec 5.9.2). When skip_frame >=
+AVDISCARD_NONREF:
+- Non-reference frame OBUs (refresh_frame_flags == 0) and non-delayed-key
+  show_existing_frame OBUs are stripped per-OBU inside mixed temporal units
+  (wrapping contiguous prefixes zero-copy via dav1d_data_wrap), or entire
+  packets are dropped with zero copies/allocations via reusable scratch AVPacket.
+- All reference slots, CDF/segmap/refmvs updates, delayed keyframes, and
+  sequence headers remain 100% bit-exact for subsequent decoded frames.
+
+Verification on Jurassic.World.Rebirth (4K 10-bit AV1, 16-frame pyramid,
+~6.79s GOP, dav1d HEAD 12da134, 12T/delay=6):
+- Output frames per EXACT_SEEK dropped 164 -> 6; demux 11.47 -> 7.27 ms.
+- Control B (9.1) -> Commit 2 (5 runs):
+  EXACT_SEEK 1574.59 -> 1039-1145 ms (p95 3690 -> 2323 ms)
+  BACKWARD_SCRUB 1176-1378 -> 864-889 ms (p95 3758-4063 -> 2566 ms)
+  KEYFRAME_SEEK 30.87 -> 20.55 ms (p95 53.69 -> 24.85 ms)
+- Bit-exact verification:
+  * BITEXACT_HASH fnv64=0xb6596f129fcaa325 (0 mismatches vs Control A & B)
+  * verify_av1_seek: 5/5 seeks x 24 post-seek continuation frames (120 frames)
+    plus AVDISCARD_NONKEY keyframe mode match Control B bit-for-bit.
+
+(cherry picked from commit 84b17cd338e47013ffe60eca75445bf2ee29e22f)
+---
+ libavcodec/libdav1d.c | 364 +++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 345 insertions(+), 19 deletions(-)
+
+diff --git a/libavcodec/libdav1d.c b/libavcodec/libdav1d.c
+index 0f713efac2..0b1cb6bb5c 100644
+--- a/libavcodec/libdav1d.c
++++ b/libavcodec/libdav1d.c
+@@ -30,12 +30,14 @@
+ #include "libavutil/opt.h"
+ 
+ #include "atsc_a53.h"
++#include "av1.h"
+ #include "av1_parse.h"
+ #include "avcodec.h"
+ #include "bytestream.h"
+ #include "codec_internal.h"
+ #include "decode.h"
+ #include "dovi_rpu.h"
++#include "get_bits.h"
+ #include "internal.h"
+ #include "itut35.h"
+ 
+@@ -50,6 +52,10 @@ typedef struct Libdav1dContext {
+     int pool_size;
+ 
+     Dav1dData data;
++    AVPacket *pkt_scratch;
++    Dav1dSequenceHeader seq_hdr;
++    int has_seq_hdr;
++    uint8_t delayed_key_mask;
+     int max_frame_delay;
+     int apply_grain;
+     int operating_point;
+@@ -160,8 +166,9 @@ static void libdav1d_init_params(AVCodecContext *c, const Dav1dSequenceHeader *s
+                                     (unsigned)seq->time_scale);
+ }
+ 
+-static av_cold int libdav1d_parse_extradata(AVCodecContext *c)
++static int libdav1d_parse_extradata(AVCodecContext *c)
+ {
++    Libdav1dContext *dav1d = c->priv_data;
+     Dav1dSequenceHeader seq;
+     size_t offset = 0;
+     int res;
+@@ -191,6 +198,9 @@ static av_cold int libdav1d_parse_extradata(AVCodecContext *c)
+     if (res < 0)
+         return 0; // Assume no seqhdr OBUs are present
+ 
++    dav1d->seq_hdr     = seq;
++    dav1d->has_seq_hdr = 1;
++
+     libdav1d_init_params(c, &seq);
+     res = ff_set_dimensions(c, seq.max_width, seq.max_height);
+     if (res < 0)
+@@ -272,6 +282,9 @@ static void libdav1d_flush(AVCodecContext *c)
+     Libdav1dContext *dav1d = c->priv_data;
+ 
+     dav1d_data_unref(&dav1d->data);
++    if (dav1d->pkt_scratch)
++        av_packet_unref(dav1d->pkt_scratch);
++    dav1d->delayed_key_mask = 0;
+     dav1d_flush(dav1d->c);
+ }
+ 
+@@ -287,6 +300,284 @@ static void libdav1d_user_data_free(const uint8_t *data, void *opaque) {
+     av_packet_free(&pkt);
+ }
+ 
++/* Parse uncompressed_header() bits up through refresh_frame_flags (AV1 spec 5.9.2). */
++static int parse_av1_frame_header_ref_flags(const Dav1dSequenceHeader *seq,
++                                            const uint8_t *payload, int size,
++                                            int temporal_id, int spatial_id,
++                                            int *show_existing, int *existing_idx,
++                                            int *frame_type, int *show_frame,
++                                            uint8_t *refresh_flags)
++{
++    GetBitContext gb;
++    int ret, sef = 0, ft, sf, er, sct;
++
++    if (!seq || size <= 0)
++        return AVERROR(EINVAL);
++
++    ret = init_get_bits8(&gb, payload, FFMIN(size, 256));
++    if (ret < 0)
++        return ret;
++
++    if (!seq->reduced_still_picture_header)
++        sef = get_bits1(&gb);
++    *show_existing = sef;
++    if (sef) {
++        *existing_idx  = get_bits(&gb, 3);
++        *frame_type    = AV1_FRAME_INTER;
++        *show_frame    = 1;
++        *refresh_flags = 0;
++        return get_bits_left(&gb) < 0 ? AVERROR_INVALIDDATA : 0;
++    }
++
++    if (seq->reduced_still_picture_header) {
++        ft = AV1_FRAME_KEY;
++        sf = 1;
++    } else {
++        ft = get_bits(&gb, 2);
++        sf = get_bits1(&gb);
++    }
++    *frame_type = ft;
++    *show_frame = sf;
++
++    if (sf) {
++        if (seq->decoder_model_info_present && !seq->equal_picture_interval)
++            skip_bits_long(&gb, seq->frame_presentation_delay_length);
++    } else {
++        skip_bits1(&gb); /* showable_frame */
++    }
++
++    er = (ft == AV1_FRAME_KEY && sf) ||
++         ft == AV1_FRAME_SWITCH ||
++         seq->reduced_still_picture_header ||
++         get_bits1(&gb);
++
++    skip_bits1(&gb); /* disable_cdf_update */
++    sct = (seq->screen_content_tools == DAV1D_ADAPTIVE)
++              ? get_bits1(&gb)
++              : seq->screen_content_tools;
++    if (sct && seq->force_integer_mv == DAV1D_ADAPTIVE)
++        skip_bits1(&gb); /* force_integer_mv */
++
++    if (seq->frame_id_numbers_present)
++        skip_bits_long(&gb, seq->frame_id_n_bits);
++
++    if (!seq->reduced_still_picture_header && ft != AV1_FRAME_SWITCH)
++        skip_bits1(&gb); /* frame_size_override_flag */
++
++    if (seq->order_hint)
++        skip_bits(&gb, seq->order_hint_n_bits);
++
++    if (!er && (ft == AV1_FRAME_INTER || ft == AV1_FRAME_SWITCH))
++        skip_bits(&gb, 3); /* primary_ref_frame */
++
++    if (seq->decoder_model_info_present) {
++        if (get_bits1(&gb)) { /* buffer_removal_time_present_flag */
++            for (int i = 0; i < seq->num_operating_points; i++) {
++                const struct Dav1dSequenceHeaderOperatingPoint *op = &seq->operating_points[i];
++                if (op->decoder_model_param_present) {
++                    int in_tl = (op->idc >> temporal_id) & 1;
++                    int in_sl = (op->idc >> (spatial_id + 8)) & 1;
++                    if (!op->idc || (in_tl && in_sl))
++                        skip_bits_long(&gb, seq->buffer_removal_delay_length);
++                }
++            }
++        }
++    }
++
++    if (ft == AV1_FRAME_KEY || ft == AV1_FRAME_INTRA_ONLY)
++        *refresh_flags = (ft == AV1_FRAME_KEY && sf) ? 0xFF : get_bits(&gb, 8);
++    else
++        *refresh_flags = (ft == AV1_FRAME_SWITCH) ? 0xFF : get_bits(&gb, 8);
++
++    return get_bits_left(&gb) < 0 ? AVERROR_INVALIDDATA : 0;
++}
++
++typedef struct AV1ObuSpan {
++    int off;
++    int len;
++} AV1ObuSpan;
++
++static inline int append_obu_span(AV1ObuSpan *spans, int *span_count,
++                                  int max_spans, int span_off, int span_len)
++{
++    if (*span_count > 0 &&
++        spans[*span_count - 1].off + spans[*span_count - 1].len == span_off) {
++        spans[*span_count - 1].len += span_len;
++        return 0;
++    }
++    if (*span_count >= max_spans)
++        return -1;
++    spans[*span_count].off = span_off;
++    spans[*span_count].len = span_len;
++    (*span_count)++;
++    return 0;
++}
++
++/* Filter OBUs inside pkt when skip_frame >= AVDISCARD_NONREF while tracking sequence
++ * headers and delayed-keyframe reference slots for bit-exact reference state.
++ * Returns: 1 = wrap full pkt zero-copy, 0 = skip entire pkt, >0 prefix / <0 error,
++ * or populates *kept_bytes & spans[] for partial packet filtering. */
++static int libdav1d_plan_skip(Libdav1dContext *dav1d, AVCodecContext *c,
++                              const AVPacket *pkt,
++                              AV1ObuSpan *spans, int max_spans,
++                              int *nb_spans, int *kept_bytes,
++                              int *all_kept, int *contiguous_prefix)
++{
++    const int skip = c->skip_frame;
++    const uint8_t *buf = pkt->data;
++    int rem = pkt->size;
++    int off = 0;
++    int drop_tiles = 0;
++    int meta_start = -1;
++    int has_seq = 0;
++    int span_count = 0;
++    int total = 0;
++    int dropped_any = 0;
++
++    *nb_spans = 0;
++    *kept_bytes = 0;
++    *all_kept = 1;
++    *contiguous_prefix = 0;
++
++    if (skip < AVDISCARD_NONREF && dav1d->has_seq_hdr && !(pkt->flags & AV_PKT_FLAG_KEY))
++        return 1;
++
++    while (rem > 0) {
++        int64_t obu_size = 0;
++        int start_pos = 0, type = 0, temporal_id = 0, spatial_id = 0;
++        int len = parse_obu_header(buf + off, rem, &obu_size, &start_pos,
++                                   &type, &temporal_id, &spatial_id);
++        int keep = 1;
++
++        if (len <= 0 || obu_size < 0 || start_pos > len)
++            goto keep_full_verbatim;
++
++        switch (type) {
++        case AV1_OBU_SEQUENCE_HEADER: {
++            Dav1dSequenceHeader seq;
++            if (dav1d_parse_sequence_header(&seq, buf + off, len) >= 0) {
++                dav1d->seq_hdr     = seq;
++                dav1d->has_seq_hdr = 1;
++            }
++            has_seq = 1;
++            drop_tiles = 0;
++            keep = 1;
++            break;
++        }
++        case AV1_OBU_TEMPORAL_DELIMITER:
++        case AV1_OBU_PADDING:
++            /* Keep wrappers attached to a kept packet, but never force packet keep by themselves. */
++            keep = (skip < AVDISCARD_NONREF);
++            if (!keep && meta_start < 0)
++                meta_start = off;
++            goto next_obu;
++        case AV1_OBU_METADATA:
++            if (skip >= AVDISCARD_NONREF) {
++                if (meta_start < 0)
++                    meta_start = off;
++                goto next_obu;
++            }
++            keep = 1;
++            break;
++        case AV1_OBU_FRAME:
++        case AV1_OBU_FRAME_HEADER: {
++            int sef = 0, existing_idx = 0, ft = 0, sf = 0;
++            uint8_t refresh_flags = 0;
++
++            if (!dav1d->has_seq_hdr ||
++                parse_av1_frame_header_ref_flags(&dav1d->seq_hdr,
++                                                 buf + off + start_pos,
++                                                 (int)obu_size,
++                                                 temporal_id, spatial_id,
++                                                 &sef, &existing_idx,
++                                                 &ft, &sf, &refresh_flags) < 0) {
++                goto keep_full_verbatim;
++            }
++
++            if (sef) {
++                int is_delayed_key = (dav1d->delayed_key_mask >> existing_idx) & 1;
++                if (skip >= AVDISCARD_ALL)
++                    keep = 0;
++                else if (is_delayed_key) {
++                    keep = 1;
++                    dav1d->delayed_key_mask = 0;
++                } else if (skip >= AVDISCARD_NONREF) {
++                    keep = 0;
++                } else {
++                    keep = 1;
++                }
++            } else {
++                if (skip >= AVDISCARD_ALL)
++                    keep = 0;
++                else if (skip >= AVDISCARD_NONKEY)
++                    keep = (ft == AV1_FRAME_KEY);
++                else if (skip >= AVDISCARD_NONINTRA)
++                    keep = (ft == AV1_FRAME_KEY || ft == AV1_FRAME_INTRA_ONLY);
++                else if (skip >= AVDISCARD_NONREF)
++                    keep = (refresh_flags != 0 || ft == AV1_FRAME_KEY || ft == AV1_FRAME_SWITCH);
++                else
++                    keep = 1;
++
++                if (ft == AV1_FRAME_KEY)
++                    dav1d->delayed_key_mask = sf ? 0 : refresh_flags;
++                else if (keep && refresh_flags)
++                    dav1d->delayed_key_mask &= ~refresh_flags;
++            }
++
++            drop_tiles = (type == AV1_OBU_FRAME_HEADER) ? !keep : 0;
++            break;
++        }
++        case AV1_OBU_REDUNDANT_FRAME_HEADER:
++            keep = !drop_tiles;
++            break;
++        case AV1_OBU_TILE_GROUP:
++            keep = !drop_tiles;
++            break;
++        default:
++            goto keep_full_verbatim;
++        }
++
++        if (keep) {
++            int span_off = (meta_start >= 0) ? meta_start : off;
++            int span_len = (off + len) - span_off;
++            meta_start = -1;
++            if (append_obu_span(spans, &span_count, max_spans, span_off, span_len) < 0)
++                goto keep_full_verbatim;
++            total += span_len;
++        } else {
++            meta_start = -1;
++            dropped_any = 1;
++        }
++
++next_obu:
++        off += len;
++        rem -= len;
++    }
++
++    /* Flush trailing global metadata if packet had a sequence header and no frames followed. */
++    if (has_seq && meta_start >= 0 && off > meta_start) {
++        int span_len = off - meta_start;
++        if (append_obu_span(spans, &span_count, max_spans, meta_start, span_len) < 0)
++            goto keep_full_verbatim;
++        total += span_len;
++    }
++
++    if (skip < AVDISCARD_NONREF)
++        return 1;
++
++    if (!dropped_any || total == pkt->size)
++        return 1;
++
++    *all_kept = 0;
++    *nb_spans = span_count;
++    *kept_bytes = total;
++    *contiguous_prefix = (span_count == 1 && spans[0].off == 0 && total > 0);
++    return 0;
++
++keep_full_verbatim:
++    return 1;
++}
++
+ static int libdav1d_receive_frame_internal(AVCodecContext *c, Dav1dPicture *p)
+ {
+     Libdav1dContext *dav1d = c->priv_data;
+@@ -294,37 +585,70 @@ static int libdav1d_receive_frame_internal(AVCodecContext *c, Dav1dPicture *p)
+     int res;
+ 
+     if (!data->sz) {
+-        AVPacket *pkt = av_packet_alloc();
+-
+-        if (!pkt)
+-            return AVERROR(ENOMEM);
++        AVPacket *pkt;
++        if (!dav1d->pkt_scratch) {
++            dav1d->pkt_scratch = av_packet_alloc();
++            if (!dav1d->pkt_scratch)
++                return AVERROR(ENOMEM);
++        }
++        pkt = dav1d->pkt_scratch;
+ 
+         res = ff_decode_get_packet(c, pkt);
+-        if (res < 0 && res != AVERROR_EOF) {
+-            av_packet_free(&pkt);
++        if (res < 0 && res != AVERROR_EOF)
+             return res;
+-        }
+ 
+         if (pkt->size) {
+-            res = dav1d_data_wrap(data, pkt->data, pkt->size,
+-                                  libdav1d_data_free, pkt->buf);
+-            if (res < 0) {
+-                av_packet_free(&pkt);
+-                return res;
++            AV1ObuSpan spans[32];
++            int nb_spans = 0, kept_bytes = 0, all_kept = 1, contiguous_prefix = 0;
++            AVPacket *owned;
++
++            if (libdav1d_plan_skip(dav1d, c, pkt, spans, FF_ARRAY_ELEMS(spans),
++                                   &nb_spans, &kept_bytes, &all_kept, &contiguous_prefix) == 0 &&
++                kept_bytes == 0) {
++                av_packet_unref(pkt);
++                goto get_picture;
+             }
+ 
+-            pkt->buf = NULL;
++            owned = av_packet_alloc();
++            if (!owned) {
++                av_packet_unref(pkt);
++                return AVERROR(ENOMEM);
++            }
++            av_packet_move_ref(owned, pkt);
++
++            if (all_kept || contiguous_prefix) {
++                int wrap_size = all_kept ? owned->size : kept_bytes;
++                res = dav1d_data_wrap(data, owned->data, wrap_size,
++                                      libdav1d_data_free, owned->buf);
++                if (res < 0) {
++                    av_packet_free(&owned);
++                    return res;
++                }
++                owned->buf = NULL;
++            } else {
++                uint8_t *dst = dav1d_data_create(data, kept_bytes);
++                int cursor = 0;
++                if (!dst) {
++                    av_packet_free(&owned);
++                    return AVERROR(ENOMEM);
++                }
++                for (int i = 0; i < nb_spans; i++) {
++                    memcpy(dst + cursor, owned->data + spans[i].off, spans[i].len);
++                    cursor += spans[i].len;
++                }
++                av_buffer_unref(&owned->buf);
++                owned->data = NULL;
++                owned->size = 0;
++            }
+ 
+-            res = dav1d_data_wrap_user_data(data, (const uint8_t *)pkt,
+-                                            libdav1d_user_data_free, pkt);
++            res = dav1d_data_wrap_user_data(data, (const uint8_t *)owned,
++                                            libdav1d_user_data_free, owned);
+             if (res < 0) {
+-                av_packet_free(&pkt);
++                av_packet_free(&owned);
+                 dav1d_data_unref(data);
+                 return res;
+             }
+-            pkt = NULL;
+         } else {
+-            av_packet_free(&pkt);
+             if (res >= 0)
+                 return AVERROR(EAGAIN);
+         }
+@@ -340,6 +664,7 @@ static int libdav1d_receive_frame_internal(AVCodecContext *c, Dav1dPicture *p)
+         }
+     }
+ 
++get_picture:
+     res = dav1d_get_picture(dav1d->c, p);
+     if (res < 0) {
+         if (res == AVERROR(EINVAL)) {
+@@ -570,6 +895,7 @@ static av_cold int libdav1d_close(AVCodecContext *c)
+     av_buffer_pool_uninit(&dav1d->pool);
+     ff_dovi_ctx_unref(&dav1d->dovi);
+     dav1d_data_unref(&dav1d->data);
++    av_packet_free(&dav1d->pkt_scratch);
+     dav1d_close(&dav1d->c);
+ 
+     return 0;

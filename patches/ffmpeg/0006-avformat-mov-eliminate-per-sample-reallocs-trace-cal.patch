@@ -1,0 +1,515 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Sun, 13 Dec 2026 21:32:16 +0000
+Subject: [PATCH 06/14] avformat/mov: eliminate per-sample reallocs, trace
+ calls, and double-buffering in index build
+
+- add_index_entry / add_tts_entry: skip cross-DLL av_fast_realloc calls
+  when existing capacity already covers the next entry
+- mov_fix_index: reuse index_entries and tts_data in-place when there is
+  a single non-empty edit list entry (avoiding multi-megabyte allocation,
+  page-fault, and free churn); pre-size once for multi-edit streams; hoist
+  av_log_get_level() out of the per-sample loop to guard AV_LOG_TRACE and
+  AV_LOG_DEBUG calls
+- mov_merge_tts_data: fuse ctts + single-entry stts (common CFR MP4 case)
+  into a single cache pass and lift bounds checks out of inner loops
+- mov_build_index & mov_estimate_video_delay: hoist log-level and stream
+  invariants out of inner per-sample loops and early-exit video_delay once
+  MAX_REORDER_DELAY is reached
+
+Measured on 26.4 GB 2K H.264 MP4 (181k video + 355k audio samples):
+OPEN_HDR_MS 42.63 -> 16.32 ms (p95 57.46 -> 16.53 ms), OPEN+FSI_MS
+51.98 -> 17.95 ms, with byte-exact ffprobe JSON and BITEXACT_HASH parity.
+
+(cherry picked from commit a952cb8454e5c483a49ecb8e0681d913b7cfd81e)
+---
+ libavformat/mov.c | 284 +++++++++++++++++++++++++++++++++-------------
+ 1 file changed, 205 insertions(+), 79 deletions(-)
+
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index 2fe8524cf3..aa76e991af 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -4450,25 +4450,25 @@ static int64_t add_index_entry(AVStream *st, int64_t pos, int64_t timestamp,
+     FFStream *const sti = ffstream(st);
+     AVIndexEntry *entries, *ie;
+     int64_t index = -1;
+-    const size_t min_size_needed = (sti->nb_index_entries + 1) * sizeof(AVIndexEntry);
+-
+-    // Double the allocation each time, to lower memory fragmentation.
+-    // Another difference from ff_add_index_entry function.
+-    const size_t requested_size =
+-        min_size_needed > sti->index_entries_allocated_size ?
+-        FFMAX(min_size_needed, 2 * sti->index_entries_allocated_size) :
+-        min_size_needed;
++    size_t min_size_needed;
+ 
+     if (sti->nb_index_entries + 1U >= UINT_MAX / sizeof(AVIndexEntry))
+         return -1;
+ 
+-    entries = av_fast_realloc(sti->index_entries,
+-                              &sti->index_entries_allocated_size,
+-                              requested_size);
+-    if (!entries)
+-        return -1;
+-
+-    sti->index_entries = entries;
++    min_size_needed = (size_t)(sti->nb_index_entries + 1) * sizeof(AVIndexEntry);
++    entries = sti->index_entries;
++    if (min_size_needed > sti->index_entries_allocated_size) {
++        // Double the allocation each time, to lower memory fragmentation.
++        size_t requested_size = FFMAX(min_size_needed, (size_t)2 * sti->index_entries_allocated_size);
++        if (requested_size > UINT_MAX)
++            requested_size = min_size_needed;
++        entries = av_fast_realloc(entries,
++                                  &sti->index_entries_allocated_size,
++                                  requested_size);
++        if (!entries)
++            return -1;
++        sti->index_entries = entries;
++    }
+ 
+     index = sti->nb_index_entries++;
+     ie= &entries[index];
+@@ -4501,21 +4501,22 @@ static int add_tts_entry(MOVTimeToSample **tts_data, unsigned int *tts_count, un
+                          int count, int offset, unsigned int duration)
+ {
+     MOVTimeToSample *tts_buf_new;
+-    const size_t min_size_needed = (*tts_count + 1) * sizeof(MOVTimeToSample);
+-    const size_t requested_size =
+-        min_size_needed > *allocated_size ?
+-        FFMAX(min_size_needed, 2 * (*allocated_size)) :
+-        min_size_needed;
++    size_t min_size_needed;
+ 
+     if ((unsigned)(*tts_count) >= UINT_MAX / sizeof(MOVTimeToSample) - 1)
+         return -1;
+ 
+-    tts_buf_new = av_fast_realloc(*tts_data, allocated_size, requested_size);
+-
+-    if (!tts_buf_new)
+-        return -1;
+-
+-    *tts_data = tts_buf_new;
++    min_size_needed = (size_t)(*tts_count + 1) * sizeof(MOVTimeToSample);
++    tts_buf_new = *tts_data;
++    if (min_size_needed > *allocated_size) {
++        size_t requested_size = FFMAX(min_size_needed, (size_t)2 * (*allocated_size));
++        if (requested_size > UINT_MAX)
++            requested_size = min_size_needed;
++        tts_buf_new = av_fast_realloc(tts_buf_new, allocated_size, requested_size);
++        if (!tts_buf_new)
++            return -1;
++        *tts_data = tts_buf_new;
++    }
+ 
+     tts_buf_new[*tts_count].count = count;
+     tts_buf_new[*tts_count].offset = offset;
+@@ -4541,22 +4542,21 @@ static void mov_estimate_video_delay(MOVContext *c, AVStream* st)
+ 
+     if (st->codecpar->video_delay <= 0 && msc->ctts_count &&
+         st->codecpar->codec_id == AV_CODEC_ID_H264) {
+-        st->codecpar->video_delay = 0;
+-        for (int ind = 0; ind < sti->nb_index_entries && ctts_ind < msc->tts_count; ++ind) {
++        const AVIndexEntry *entries = sti->index_entries;
++        const MOVTimeToSample *tts = msc->tts_data;
++        const int nb_entries = sti->nb_index_entries;
++        const unsigned int tts_count = msc->tts_count;
++        int delay = 0;
++
++        for (int ind = 0; ind < nb_entries && ctts_ind < tts_count; ++ind) {
+             // Point j to the last elem of the buffer and insert the current pts there.
+             j = buf_start;
+-            buf_start = (buf_start + 1);
++            buf_start = buf_start + 1;
+             if (buf_start == MAX_REORDER_DELAY + 1)
+                 buf_start = 0;
+ 
+-            pts_buf[j] = sti->index_entries[ind].timestamp + msc->tts_data[ctts_ind].offset;
++            pts_buf[j] = entries[ind].timestamp + tts[ctts_ind].offset;
+ 
+-            // The timestamps that are already in the sorted buffer, and are greater than the
+-            // current pts, are exactly the timestamps that need to be buffered to output PTS
+-            // in correct sorted order.
+-            // Hence the video delay (which is the buffer size used to sort DTS and output PTS),
+-            // can be computed as the maximum no. of swaps any particular timestamp needs to
+-            // go through, to keep this buffer in sorted order.
+             num_swaps = 0;
+             while (j != buf_start) {
+                 r = j - 1;
+@@ -4569,14 +4569,19 @@ static void mov_estimate_video_delay(MOVContext *c, AVStream* st)
+                 }
+                 j = r;
+             }
+-            st->codecpar->video_delay = FFMAX(st->codecpar->video_delay, num_swaps);
++            if (num_swaps > delay) {
++                delay = num_swaps;
++                if (delay == MAX_REORDER_DELAY)
++                    break;
++            }
+ 
+             ctts_sample++;
+-            if (ctts_sample == msc->tts_data[ctts_ind].count) {
++            if (ctts_sample == tts[ctts_ind].count) {
+                 ctts_ind++;
+                 ctts_sample = 0;
+             }
+         }
++        st->codecpar->video_delay = delay;
+         av_log(c->fc, AV_LOG_DEBUG, "Setting codecpar->delay to %d for stream st: %d\n",
+                st->codecpar->video_delay, st->index);
+     }
+@@ -4668,11 +4673,22 @@ static void mov_fix_index(MOVContext *mov, AVStream *st)
+     MOVIndexRange *current_index_range = NULL;
+     int found_keyframe_after_edit = 0;
+     int found_non_empty_edit = 0;
++    int non_empty_edits = 0;
++    int in_place;
++    const int log_level = av_log_get_level();
++    const int trace_enabled = log_level >= AV_LOG_TRACE;
++    const int debug_enabled = log_level >= AV_LOG_DEBUG;
+ 
+     if (!msc->elst_data || msc->elst_count <= 0 || nb_old <= 0) {
+         return;
+     }
+ 
++    for (unsigned int ei = 0; ei < msc->elst_count; ei++) {
++        if (msc->elst_data[ei].time != -1)
++            non_empty_edits++;
++    }
++    in_place = (non_empty_edits == 1);
++
+     int64_t max_entries = nb_old * 16LL + (1 << 16);
+ 
+     // allocate the index ranges array
+@@ -4684,17 +4700,21 @@ static void mov_fix_index(MOVContext *mov, AVStream *st)
+     }
+     msc->current_index_range = msc->index_ranges;
+ 
+-    // Clean AVStream from traces of old index
+-    sti->index_entries = NULL;
+-    sti->index_entries_allocated_size = 0;
++    // Clean AVStream from traces of old index (reuse buffers in-place for single non-empty edit)
++    if (!in_place) {
++        sti->index_entries = NULL;
++        sti->index_entries_allocated_size = 0;
++    }
+     sti->nb_index_entries = 0;
+ 
+     // Clean time to sample fields of MOVStreamContext
+-    msc->tts_data = NULL;
++    if (!in_place) {
++        msc->tts_data = NULL;
++        msc->tts_allocated_size = 0;
++    }
+     msc->tts_count = 0;
+     msc->tts_index = 0;
+     msc->tts_sample = 0;
+-    msc->tts_allocated_size = 0;
+ 
+     // Reinitialize min_corrected_pts so that it can be computed again.
+     msc->min_corrected_pts = -1;
+@@ -4728,6 +4748,19 @@ static void mov_fix_index(MOVContext *mov, AVStream *st)
+         }
+         found_non_empty_edit = 1;
+ 
++        /* Pre-size output index and tts buffers once to avoid ~18 power-of-two realloc copies */
++        if (!sti->index_entries && nb_old > 0 && (unsigned)nb_old < UINT_MAX / sizeof(*sti->index_entries)) {
++            sti->index_entries = av_malloc_array(nb_old, sizeof(*sti->index_entries));
++            if (sti->index_entries)
++                sti->index_entries_allocated_size = (unsigned)nb_old * sizeof(*sti->index_entries);
++        }
++        if (!msc->tts_data && tts_data_old && tts_count_old > 0 &&
++            (uint64_t)tts_count_old < UINT_MAX / sizeof(*msc->tts_data)) {
++            msc->tts_data = av_malloc_array((size_t)tts_count_old, sizeof(*msc->tts_data));
++            if (msc->tts_data)
++                msc->tts_allocated_size = (unsigned)tts_count_old * sizeof(*msc->tts_data);
++        }
++
+         // If we encounter a non-negative edit list reset the skip_samples/initial_padding fields and set them
+         // according to the edit list below.
+         if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+@@ -4792,8 +4825,9 @@ static void mov_fix_index(MOVContext *mov, AVStream *st)
+ 
+             if (tts_data_old && tts_index_old < tts_count_old) {
+                 curr_ctts = tts_data_old[tts_index_old].offset;
+-                av_log(mov->fc, AV_LOG_TRACE, "stts: %"PRId64" ctts: %"PRId64", tts_index: %"PRId64", tts_count: %"PRId64"\n",
+-                       curr_cts, curr_ctts, tts_index_old, tts_count_old);
++                if (trace_enabled)
++                    av_log(mov->fc, AV_LOG_TRACE, "stts: %"PRId64" ctts: %"PRId64", tts_index: %"PRId64", tts_count: %"PRId64"\n",
++                           curr_cts, curr_ctts, tts_index_old, tts_count_old);
+                 curr_cts += curr_ctts;
+                 tts_sample_old++;
+                 if (tts_sample_old == tts_data_old[tts_index_old].count) {
+@@ -4833,10 +4867,12 @@ static void mov_fix_index(MOVContext *mov, AVStream *st)
+                         }
+                     }
+ 
+-                    av_log(mov->fc, AV_LOG_DEBUG, "skip %d audio samples from curr_cts: %"PRId64"\n", packet_skip_samples, curr_cts);
++                    if (debug_enabled)
++                        av_log(mov->fc, AV_LOG_DEBUG, "skip %d audio samples from curr_cts: %"PRId64"\n", packet_skip_samples, curr_cts);
+                 } else {
+                     flags |= AVINDEX_DISCARD_FRAME;
+-                    av_log(mov->fc, AV_LOG_DEBUG, "drop a frame at curr_cts: %"PRId64" @ %"PRId64"\n", curr_cts, index);
++                    if (debug_enabled)
++                        av_log(mov->fc, AV_LOG_DEBUG, "drop a frame at curr_cts: %"PRId64" @ %"PRId64"\n", curr_cts, index);
+ 
+                     if (edit_list_start_encountered == 0) {
+                         if (!av_dynarray2_add((void **)&frame_duration_buffer, &num_discarded_begin,
+@@ -4938,9 +4974,11 @@ truncated:
+     st->duration = FFMIN(st->duration, edit_list_dts_entry_end - start_dts);
+     st->codecpar->initial_padding = sti->skip_samples;
+ 
+-    // Free the old index and the old CTTS structures
+-    av_free(e_old);
+-    av_free(tts_data_old);
++    // Free the old index and the old CTTS structures (unless updated in-place)
++    if (e_old != sti->index_entries)
++        av_free(e_old);
++    if (tts_data_old != msc->tts_data)
++        av_free(tts_data_old);
+     av_freep(&frame_duration_buffer);
+ 
+     // Null terminate the index ranges array
+@@ -5042,6 +5080,56 @@ static int mov_merge_tts_data(MOVContext *mov, AVStream *st, int flags)
+     if (!sc->sample_count || sc->sample_count >= UINT_MAX / sizeof(*sc->tts_data))
+         return -1;
+ 
++    if (ctts && stts && sc->stts_count == 1) {
++        /* Common CFR MP4 fast path: fuse ctts + single-entry stts into one cache pass */
++        const unsigned int sample_count = sc->sample_count;
++        const unsigned int stts_lim = FFMIN((unsigned int)sc->stts_data[0].count, sample_count);
++        const unsigned int dur = sc->stts_data[0].duration;
++        MOVTimeToSample *tts_data = av_fast_realloc(NULL, &sc->tts_allocated_size,
++                                                    sample_count * sizeof(*sc->tts_data));
++        unsigned int uidx = 0, orig_tts_count, done;
++        if (!tts_data)
++            return -1;
++        sc->tts_data = tts_data;
++
++        for (unsigned int i = 0; i < sc->ctts_count && uidx < sample_count; i++) {
++            const int offset = sc->ctts_data[i].offset;
++            unsigned int n = FFMIN((unsigned int)sc->ctts_data[i].count, sample_count - uidx);
++            if (uidx < stts_lim) {
++                unsigned int n1 = FFMIN(n, stts_lim - uidx);
++                for (unsigned int j = 0; j < n1; j++) {
++                    tts_data[uidx].count    = 1;
++                    tts_data[uidx].duration = dur;
++                    tts_data[uidx].offset   = offset;
++                    uidx++;
++                }
++                n -= n1;
++            }
++            for (unsigned int j = 0; j < n; j++) {
++                tts_data[uidx].count    = 1;
++                tts_data[uidx].duration = 0;
++                tts_data[uidx].offset   = offset;
++                uidx++;
++            }
++        }
++        orig_tts_count = uidx;
++        while (uidx < stts_lim) {
++            tts_data[uidx].count    = 1;
++            tts_data[uidx].duration = dur;
++            tts_data[uidx].offset   = 0;
++            uidx++;
++        }
++        done = FFMAX(orig_tts_count, stts_lim);
++        if (done * sizeof(*tts_data) < sc->tts_allocated_size)
++            memset(tts_data + done, 0, sc->tts_allocated_size - done * sizeof(*tts_data));
++        sc->tts_count = done;
++        av_freep(&sc->ctts_data);
++        sc->ctts_allocated_size = 0;
++        av_freep(&sc->stts_data);
++        sc->stts_allocated_size = 0;
++        return 0;
++    }
++
+     if (ctts) {
+         MOVTimeToSample *tts_data = av_fast_realloc(NULL, &sc->tts_allocated_size,
+                                                     sc->sample_count * sizeof(*sc->tts_data));
+@@ -5049,11 +5137,11 @@ static int mov_merge_tts_data(MOVContext *mov, AVStream *st, int flags)
+             return -1;
+         sc->tts_data = tts_data;
+ 
+-        for (int i = 0; i < sc->ctts_count &&
+-                    idx < sc->sample_count; i++) {
++        for (unsigned int i = 0; i < sc->ctts_count &&
++                    (unsigned int)idx < sc->sample_count; i++) {
+             int offset = sc->ctts_data[i].offset;
+-            for (int j = 0; j < sc->ctts_data[i].count &&
+-                        idx < sc->sample_count; j++) {
++            unsigned int n = FFMIN((unsigned int)sc->ctts_data[i].count, sc->sample_count - (unsigned int)idx);
++            for (unsigned int j = 0; j < n; j++) {
+                 tts_data[idx].offset = offset;
+                 tts_data[idx++].count = 1;
+             }
+@@ -5075,16 +5163,22 @@ static int mov_merge_tts_data(MOVContext *mov, AVStream *st, int flags)
+ 
+         sc->tts_data = tts_data;
+ 
+-        for (int i = 0; i < sc->stts_count &&
+-                    idx < sc->sample_count; i++) {
++        for (unsigned int i = 0; i < sc->stts_count &&
++                    (unsigned int)idx < sc->sample_count; i++) {
+             unsigned int dur = sc->stts_data[i].duration;
+-            for (int j = 0; j < sc->stts_data[i].count &&
+-                        idx < sc->sample_count; j++) {
++            unsigned int n = FFMIN((unsigned int)sc->stts_data[i].count, sc->sample_count - (unsigned int)idx);
++            if ((unsigned int)idx < orig_tts_count) {
++                unsigned int n1 = FFMIN(n, orig_tts_count - (unsigned int)idx);
++                for (unsigned int j = 0; j < n1; j++) {
++                    tts_data[idx].duration = dur;
++                    tts_data[idx++].count = 1;
++                }
++                n -= n1;
++            }
++            for (unsigned int j = 0; j < n; j++) {
+                 tts_data[idx].duration = dur;
+                 tts_data[idx].count = 1;
+-                if (idx >= orig_tts_count)
+-                    tts_data[idx].offset = 0;
+-                idx++;
++                tts_data[idx++].offset = 0;
+             }
+         }
+ 
+@@ -5209,8 +5303,28 @@ static void mov_build_index(MOVContext *mov, AVStream *st)
+         if (ret < 0)
+             return;
+ 
++        {
++        const int trace_enabled = av_log_get_level() >= AV_LOG_TRACE;
++        const int is_video = (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO);
++        const int is_audio = (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO);
++        const int keyframe_absent = sc->keyframe_absent;
++        const unsigned int keyframe_count = sc->keyframe_count;
++        const unsigned int *const keyframes = sc->keyframes;
++        const unsigned int stps_count = sc->stps_count;
++        const unsigned int *const stps_data = sc->stps_data;
++        const unsigned int *const sample_sizes = sc->sample_sizes;
++        const unsigned int sample_count = sc->sample_count;
++        const MOVTimeToSample *const tts_data = sc->tts_data;
++        const unsigned int tts_count = sc->tts_count;
++        const int pseudo_stream_id = sc->pseudo_stream_id;
++        AVIndexEntry *const entries = sti->index_entries;
++        int nb_entries = sti->nb_index_entries;
++
+         for (i = 0; i < sc->chunk_count; i++) {
+             int64_t next_offset = i+1 < sc->chunk_count ? sc->chunk_offsets[i+1] : INT64_MAX;
++            unsigned int chunk_samples_cnt;
++            int stream_match;
++            unsigned int stsz_sz;
+             current_offset = sc->chunk_offsets[i];
+             while (mov_stsc_index_valid(stsc_index, sc->stsc_count) &&
+                 i + 1 == sc->stsc_data[stsc_index + 1].first)
+@@ -5226,20 +5340,25 @@ static void mov_build_index(MOVContext *mov, AVStream *st)
+                 sc->stsz_sample_size = sc->sample_size;
+             }
+ 
+-            for (j = 0; j < sc->stsc_data[stsc_index].count; j++) {
++            chunk_samples_cnt = sc->stsc_data[stsc_index].count;
++            stream_match = (pseudo_stream_id == -1 || sc->stsc_data[stsc_index].id - 1 == pseudo_stream_id);
++            stsz_sz = sc->stsz_sample_size;
++
++            for (j = 0; j < chunk_samples_cnt; j++) {
+                 int keyframe = 0;
+-                if (current_sample >= sc->sample_count) {
++                if (current_sample >= sample_count) {
++                    sti->nb_index_entries = nb_entries;
+                     av_log(mov->fc, AV_LOG_ERROR, "wrong sample count\n");
+                     return;
+                 }
+ 
+-                if (!sc->keyframe_absent && (!sc->keyframe_count || current_sample+key_off == sc->keyframes[stss_index])) {
++                if (!keyframe_absent && (!keyframe_count || current_sample+key_off == keyframes[stss_index])) {
+                     keyframe = 1;
+-                    if (stss_index + 1 < sc->keyframe_count)
++                    if (stss_index + 1 < keyframe_count)
+                         stss_index++;
+-                } else if (sc->stps_count && current_sample+key_off == sc->stps_data[stps_index]) {
++                } else if (stps_count && current_sample+key_off == stps_data[stps_index]) {
+                     keyframe = 1;
+-                    if (stps_index + 1 < sc->stps_count)
++                    if (stps_index + 1 < stps_count)
+                         stps_index++;
+                 }
+                 if (rap_group_present && rap_group_index < sc->rap_group_count) {
+@@ -5250,58 +5369,65 @@ static void mov_build_index(MOVContext *mov, AVStream *st)
+                         rap_group_index++;
+                     }
+                 }
+-                if (sc->keyframe_absent
+-                    && !sc->stps_count
++                if (keyframe_absent
++                    && !stps_count
+                     && !rap_group_present
+-                    && (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO || (i==0 && j==0)))
++                    && (is_audio || (i==0 && j==0)))
+                      keyframe = 1;
+                 if (keyframe)
+                     distance = 0;
+-                sample_size = sc->stsz_sample_size > 0 ? sc->stsz_sample_size : sc->sample_sizes[current_sample];
++                sample_size = stsz_sz > 0 ? stsz_sz : sample_sizes[current_sample];
+                 if (current_offset > INT64_MAX - sample_size) {
++                    sti->nb_index_entries = nb_entries;
+                     av_log(mov->fc, AV_LOG_ERROR, "Current offset %"PRId64" or sample size %u is too large\n",
+                            current_offset,
+                            sample_size);
+                     return;
+                 }
+ 
+-                if (sc->pseudo_stream_id == -1 ||
+-                   sc->stsc_data[stsc_index].id - 1 == sc->pseudo_stream_id) {
++                if (stream_match) {
+                     AVIndexEntry *e;
+                     if (sample_size > 0x3FFFFFFF) {
++                        sti->nb_index_entries = nb_entries;
+                         av_log(mov->fc, AV_LOG_ERROR, "Sample size %u is too large\n", sample_size);
+                         return;
+                     }
+-                    e = &sti->index_entries[sti->nb_index_entries++];
++                    e = &entries[nb_entries++];
+                     e->pos = current_offset;
+                     e->timestamp = current_dts;
+                     e->size = sample_size;
+                     e->min_distance = distance;
+                     e->flags = keyframe ? AVINDEX_KEYFRAME : 0;
+-                    if (av_log_get_level() >= AV_LOG_TRACE)
++                    if (trace_enabled)
+                         av_log(mov->fc, AV_LOG_TRACE, "AVIndex stream %d, sample %u, offset %"PRIx64", dts %"PRId64", "
+                                 "size %u, distance %u, keyframe %d\n", st->index, current_sample,
+                                 current_offset, current_dts, sample_size, distance, keyframe);
+-                    if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && sti->nb_index_entries < 100)
++                    if (is_video && nb_entries < 100) {
++                        sti->nb_index_entries = nb_entries;
+                         ff_rfps_add_frame(mov->fc, st, current_dts);
++                    }
+                 }
+ 
+                 current_offset += sample_size;
+                 stream_size += sample_size;
+ 
+-                if (current_dts > INT64_MAX - sc->tts_data[stts_index].duration)
++                if (current_dts > INT64_MAX - tts_data[stts_index].duration) {
++                    sti->nb_index_entries = nb_entries;
+                     return;
+-                current_dts += sc->tts_data[stts_index].duration;
++                }
++                current_dts += tts_data[stts_index].duration;
+ 
+                 distance++;
+                 stts_sample++;
+                 current_sample++;
+-                if (stts_index + 1 < sc->tts_count && stts_sample == sc->tts_data[stts_index].count) {
++                if (stts_index + 1 < tts_count && stts_sample == tts_data[stts_index].count) {
+                     stts_sample = 0;
+                     stts_index++;
+                 }
+             }
+         }
++        sti->nb_index_entries = nb_entries;
++        }
+         if (st->duration > 0)
+             st->codecpar->bit_rate = stream_size*8*sc->time_scale/st->duration;
+     } else {

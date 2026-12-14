@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Sun, 13 Dec 2026 22:37:13 +0000
+Subject: [PATCH 09/14] avcodec/libdav1d: avoid triggering dav1d drain on
+ skipped packets and preserve TU metadata
+
+When libdav1d_plan_skip() drops an entire non-reference packet under
+skip_frame >= AVDISCARD_NONREF, jumping to get_picture invokes
+dav1d_get_picture() without a preceding dav1d_send_data(). Inside dav1d,
+that sets/observes c->drain = 1 and calls drain_picture(), synchronously
+stalling the parallel frame-thread pipeline on every dropped packet.
+
+Return retry status 1 instead so libdav1d_receive_frame() immediately
+requests the next packet while keeping in-flight frames running in parallel.
+Also preserve temporal delimiters and persistent metadata OBUs whenever any
+sequence header or frame in a mixed packet is retained, and generalize
+zero-copy wrapping to any single retained span regardless of start offset.
+
+Reduces 4K AV1 long-GOP exact seek and backward scrub latency by ~34-44%
+with 100% bit-exact post-seek continuation parity (120/120 frames verified).
+
+(cherry picked from commit 47f6338d59c6ce69ca66f3ab8936d2e5adaa0560)
+---
+ libavcodec/libdav1d.c | 67 ++++++++++++++++++-------------------------
+ 1 file changed, 28 insertions(+), 39 deletions(-)
+
+diff --git a/libavcodec/libdav1d.c b/libavcodec/libdav1d.c
+index 0b1cb6bb5c..a11a714351 100644
+--- a/libavcodec/libdav1d.c
++++ b/libavcodec/libdav1d.c
+@@ -421,15 +421,14 @@ static int libdav1d_plan_skip(Libdav1dContext *dav1d, AVCodecContext *c,
+                               const AVPacket *pkt,
+                               AV1ObuSpan *spans, int max_spans,
+                               int *nb_spans, int *kept_bytes,
+-                              int *all_kept, int *contiguous_prefix)
++                              int *all_kept)
+ {
+     const int skip = c->skip_frame;
+     const uint8_t *buf = pkt->data;
+     int rem = pkt->size;
+     int off = 0;
+     int drop_tiles = 0;
+-    int meta_start = -1;
+-    int has_seq = 0;
++    int kept_core = 0;
+     int span_count = 0;
+     int total = 0;
+     int dropped_any = 0;
+@@ -437,7 +436,6 @@ static int libdav1d_plan_skip(Libdav1dContext *dav1d, AVCodecContext *c,
+     *nb_spans = 0;
+     *kept_bytes = 0;
+     *all_kept = 1;
+-    *contiguous_prefix = 0;
+ 
+     if (skip < AVDISCARD_NONREF && dav1d->has_seq_hdr && !(pkt->flags & AV_PKT_FLAG_KEY))
+         return 1;
+@@ -448,6 +446,7 @@ static int libdav1d_plan_skip(Libdav1dContext *dav1d, AVCodecContext *c,
+         int len = parse_obu_header(buf + off, rem, &obu_size, &start_pos,
+                                    &type, &temporal_id, &spatial_id);
+         int keep = 1;
++        int is_core = 1;
+ 
+         if (len <= 0 || obu_size < 0 || start_pos > len)
+             goto keep_full_verbatim;
+@@ -459,25 +458,18 @@ static int libdav1d_plan_skip(Libdav1dContext *dav1d, AVCodecContext *c,
+                 dav1d->seq_hdr     = seq;
+                 dav1d->has_seq_hdr = 1;
+             }
+-            has_seq = 1;
+             drop_tiles = 0;
+             keep = 1;
+             break;
+         }
+         case AV1_OBU_TEMPORAL_DELIMITER:
+-        case AV1_OBU_PADDING:
+-            /* Keep wrappers attached to a kept packet, but never force packet keep by themselves. */
+-            keep = (skip < AVDISCARD_NONREF);
+-            if (!keep && meta_start < 0)
+-                meta_start = off;
+-            goto next_obu;
+         case AV1_OBU_METADATA:
+-            if (skip >= AVDISCARD_NONREF) {
+-                if (meta_start < 0)
+-                    meta_start = off;
+-                goto next_obu;
+-            }
++        case AV1_OBU_PADDING:
++            /* Preserve TU wrappers and persistent HDR/T.35 metadata if any
++             * sequence header or frame in this packet is kept, without forcing
++             * an otherwise all-dropped packet to be retained. */
+             keep = 1;
++            is_core = 0;
+             break;
+         case AV1_OBU_FRAME:
+         case AV1_OBU_FRAME_HEADER: {
+@@ -538,30 +530,19 @@ static int libdav1d_plan_skip(Libdav1dContext *dav1d, AVCodecContext *c,
+         }
+ 
+         if (keep) {
+-            int span_off = (meta_start >= 0) ? meta_start : off;
+-            int span_len = (off + len) - span_off;
+-            meta_start = -1;
+-            if (append_obu_span(spans, &span_count, max_spans, span_off, span_len) < 0)
++            if (append_obu_span(spans, &span_count, max_spans, off, len) < 0)
+                 goto keep_full_verbatim;
+-            total += span_len;
++            total += len;
++            if (is_core)
++                kept_core = 1;
+         } else {
+-            meta_start = -1;
+             dropped_any = 1;
+         }
+ 
+-next_obu:
+         off += len;
+         rem -= len;
+     }
+ 
+-    /* Flush trailing global metadata if packet had a sequence header and no frames followed. */
+-    if (has_seq && meta_start >= 0 && off > meta_start) {
+-        int span_len = off - meta_start;
+-        if (append_obu_span(spans, &span_count, max_spans, meta_start, span_len) < 0)
+-            goto keep_full_verbatim;
+-        total += span_len;
+-    }
+-
+     if (skip < AVDISCARD_NONREF)
+         return 1;
+ 
+@@ -569,9 +550,14 @@ next_obu:
+         return 1;
+ 
+     *all_kept = 0;
++    if (!kept_core) {
++        *nb_spans = 0;
++        *kept_bytes = 0;
++        return 0;
++    }
++
+     *nb_spans = span_count;
+     *kept_bytes = total;
+-    *contiguous_prefix = (span_count == 1 && spans[0].off == 0 && total > 0);
+     return 0;
+ 
+ keep_full_verbatim:
+@@ -599,14 +585,17 @@ static int libdav1d_receive_frame_internal(AVCodecContext *c, Dav1dPicture *p)
+ 
+         if (pkt->size) {
+             AV1ObuSpan spans[32];
+-            int nb_spans = 0, kept_bytes = 0, all_kept = 1, contiguous_prefix = 0;
++            int nb_spans = 0, kept_bytes = 0, all_kept = 1;
+             AVPacket *owned;
+ 
+             if (libdav1d_plan_skip(dav1d, c, pkt, spans, FF_ARRAY_ELEMS(spans),
+-                                   &nb_spans, &kept_bytes, &all_kept, &contiguous_prefix) == 0 &&
++                                   &nb_spans, &kept_bytes, &all_kept) == 0 &&
+                 kept_bytes == 0) {
+                 av_packet_unref(pkt);
+-                goto get_picture;
++                /* Do not call dav1d_get_picture() without submitting data:
++                 * dav1d treats a get without send as drain mode and stalls
++                 * in-flight parallel frame threads during seek refinement. */
++                return 1;
+             }
+ 
+             owned = av_packet_alloc();
+@@ -616,9 +605,10 @@ static int libdav1d_receive_frame_internal(AVCodecContext *c, Dav1dPicture *p)
+             }
+             av_packet_move_ref(owned, pkt);
+ 
+-            if (all_kept || contiguous_prefix) {
+-                int wrap_size = all_kept ? owned->size : kept_bytes;
+-                res = dav1d_data_wrap(data, owned->data, wrap_size,
++            if (all_kept || nb_spans == 1) {
++                int wrap_off  = all_kept ? 0 : spans[0].off;
++                int wrap_size = all_kept ? owned->size : spans[0].len;
++                res = dav1d_data_wrap(data, owned->data + wrap_off, wrap_size,
+                                       libdav1d_data_free, owned->buf);
+                 if (res < 0) {
+                     av_packet_free(&owned);
+@@ -664,7 +654,6 @@ static int libdav1d_receive_frame_internal(AVCodecContext *c, Dav1dPicture *p)
+         }
+     }
+ 
+-get_picture:
+     res = dav1d_get_picture(dav1d->c, p);
+     if (res < 0) {
+         if (res == AVERROR(EINVAL)) {

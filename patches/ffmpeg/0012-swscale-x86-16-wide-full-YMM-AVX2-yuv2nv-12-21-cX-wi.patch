@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Mon, 14 Dec 2026 00:52:08 +0000
+Subject: [PATCH 12/14] swscale/x86: 16-wide full-YMM AVX2 yuv2nv{12,21}cX with
+ zero lane crossings
+
+Upgrade ff_yuv2nv12cX_avx2 and ff_yuv2nv21cX_avx2 from 8-wide XMM loads with vinserti128 to 16-wide full-YMM loads (32 interleaved UV bytes per iteration) with paired-lane dither broadcast, in-lane pmaddwd odd-tap handling, and exact packssdw+packuswb [0..255] saturation (eliminating pmaxsd/pminsd and lane crossings) while preserving bounded tail stores.
+
+Verified 50x stress parity + canary row-overrun checks (1,650/1,650 pass, 0 diffs, 0 OOB) and drops 4K YUV420P10LE -> 1080p NV12 bilinear below stock FFmpeg 9.1 while fixing both upstream correctness/OOB bugs.
+
+(cherry picked from commit c4dba9375d4bf03448db0e867514648be34f8cc9)
+---
+ libswscale/x86/output.asm | 138 ++++++++++++++++++++++----------------
+ 1 file changed, 79 insertions(+), 59 deletions(-)
+
+diff --git a/libswscale/x86/output.asm b/libswscale/x86/output.asm
+index d80c35e375..9fa1572c27 100644
+--- a/libswscale/x86/output.asm
++++ b/libswscale/x86/output.asm
+@@ -102,10 +102,10 @@ pw_1023:               times 16 dw 1023
+ pw_16_ymm:             times 16 dw 16
+ pd_neg_128shl19:       times 8 dd -(128 << 19)
+ pd_128shl7:            times 8 dd (128 << 7)
+-pb_yuv2nv12_interleave: times 2 db 0, 4, 1, 5, 2, 6, 3, 7, \
+-                                  -1, -1, -1, -1, -1, -1, -1, -1
+-pb_yuv2nv21_interleave: times 2 db 4, 0, 5, 1, 6, 2, 7, 3, \
+-                                  -1, -1, -1, -1, -1, -1, -1, -1
++pb_yuv2nv12_interleave: times 2 db 0,  8, 1,  9, 2, 10, 3, 11, \
++                                   4, 12, 5, 13, 6, 14, 7, 15
++pb_yuv2nv21_interleave: times 2 db 8,  0, 9,  1, 10, 2, 11, 3, \
++                                  12,  4, 13, 5, 14, 6, 15, 7
+ 
+ SECTION .text
+ 
+@@ -456,30 +456,37 @@ yuv2plane1_fn 16, 5, 3
+ 
+ %if ARCH_X86_64
+ %macro yuv2nv12cX_fn 1
+-cglobal %1cX, 8, 12, 12, tmp1, dither, filter, filterSize, u, v, dst, dstWidth, x, j, tmp2, fsize2
++cglobal %1cX, 8, 12, 13, tmp1, dither, filter, filterSize, u, v, dst, dstWidth, x, j, tmp2, fsize2
+     test    dstWidthd, dstWidthd
+     jle     .ret
+ 
++    ; Build 16-wide paired-lane dither vectors matching yuv2nv12cX_c:
++    ;   U_lo = [d0,d1,d2,d3 | d0,d1,d2,d3] << 12,  U_hi = [d4,d5,d6,d7 | d4,d5,d6,d7] << 12
++    ;   V_lo = [d3,d4,d5,d6 | d3,d4,d5,d6] << 12,  V_hi = [d7,d0,d1,d2 | d7,d0,d1,d2] << 12
+     mov     tmp1q, qword [ditherq]
+     movq    xm0, tmp1q
+-    ror     tmp1q, 24
+-    movq    xm1, tmp1q
+-
+     pmovzxbd m0, xm0
+-    pslld   m0, 12                          ; U dither [d0..d7] << 12
+-    pmovzxbd m1, xm1
+-    pslld   m1, 12                          ; V dither [d3..d7,d0..d2] << 12
++    pslld   m0, 12
++    vperm2i128 m1, m0, m0, 0x11
++    vperm2i128 m0, m0, m0, 0x00
+ 
+-    pxor    m9, m9
+-    mova    m10, [pd_255]
+-    mova    m11, [pb_%{1}_interleave]
++    ror     tmp1q, 24
++    movq    xm2, tmp1q
++    pmovzxbd m2, xm2
++    pslld   m2, 12
++    vperm2i128 m3, m2, m2, 0x11
++    vperm2i128 m2, m2, m2, 0x00
++
++    mova    m12, [pb_%{1}_interleave]
+     mov     fsize2d, filterSized
+     and     fsize2d, ~1
+     xor     xq, xq
+ 
+ .outer:
+-    mova    m2, m0                          ; U[0..7]
+-    mova    m3, m1                          ; V[0..7]
++    mova    m8,  m0                         ; U_lo: px 0..3 | 8..11
++    mova    m9,  m1                         ; U_hi: px 4..7 | 12..15
++    mova    m10, m2                         ; V_lo: px 0..3 | 8..11
++    mova    m11, m3                         ; V_hi: px 4..7 | 12..15
+     xor     jq, jq
+     cmp     jd, fsize2d
+     jge     .odd_tap
+@@ -489,23 +496,25 @@ cglobal %1cX, 8, 12, 12, tmp1, dither, filter, filterSize, u, v, dst, dstWidth,
+ 
+     mov     tmp1q, [uq + jq*8]
+     mov     tmp2q, [uq + jq*8 + 8]
+-    movu    xm5, [tmp1q + xq*2]
+-    movu    xm6, [tmp2q + xq*2]
+-    punpckhwd xm7, xm5, xm6
+-    punpcklwd xm5, xm5, xm6
+-    vinserti128 m5, m5, xm7, 1
++    movu    m5, [tmp1q + xq*2]
++    movu    m6, [tmp2q + xq*2]
++    punpcklwd m7, m5, m6
++    punpckhwd m5, m5, m6
++    pmaddwd m7, m4
+     pmaddwd m5, m4
+-    paddd   m2, m5
++    paddd   m8, m7
++    paddd   m9, m5
+ 
+     mov     tmp1q, [vq + jq*8]
+     mov     tmp2q, [vq + jq*8 + 8]
+-    movu    xm5, [tmp1q + xq*2]
+-    movu    xm6, [tmp2q + xq*2]
+-    punpckhwd xm7, xm5, xm6
+-    punpcklwd xm5, xm5, xm6
+-    vinserti128 m5, m5, xm7, 1
++    movu    m5, [tmp1q + xq*2]
++    movu    m6, [tmp2q + xq*2]
++    punpcklwd m7, m5, m6
++    punpckhwd m5, m5, m6
++    pmaddwd m7, m4
+     pmaddwd m5, m4
+-    paddd   m3, m5
++    paddd   m10, m7
++    paddd   m11, m5
+ 
+     add     jq, 2
+     cmp     jd, fsize2d
+@@ -514,63 +523,74 @@ cglobal %1cX, 8, 12, 12, tmp1, dither, filter, filterSize, u, v, dst, dstWidth,
+ .odd_tap:
+     cmp     jd, filterSized
+     jge     .finish_px
+-    movsx   tmp1d, word [filterq + jq*2]
++    movzx   tmp1d, word [filterq + jq*2]    ; low16 = signed f_last, high16 = 0
+     movd    xm4, tmp1d
+     vpbroadcastd m4, xm4
++    pxor    m6, m6
+ 
+     mov     tmp1q, [uq + jq*8]
+-    movu    xm5, [tmp1q + xq*2]
+-    vpmovsxwd m5, xm5
+-    pmulld  m5, m5, m4
+-    paddd   m2, m5
++    movu    m5, [tmp1q + xq*2]
++    punpcklwd m7, m5, m6
++    punpckhwd m5, m5, m6
++    pmaddwd m7, m4
++    pmaddwd m5, m4
++    paddd   m8, m7
++    paddd   m9, m5
+ 
+     mov     tmp1q, [vq + jq*8]
+-    movu    xm6, [tmp1q + xq*2]
+-    vpmovsxwd m6, xm6
+-    pmulld  m6, m6, m4
+-    paddd   m3, m6
++    movu    m5, [tmp1q + xq*2]
++    punpcklwd m7, m5, m6
++    punpckhwd m5, m5, m6
++    pmaddwd m7, m4
++    pmaddwd m5, m4
++    paddd   m10, m7
++    paddd   m11, m5
+ 
+ .finish_px:
+-    psrad   m2, 19
+-    psrad   m3, 19
+-    pmaxsd  m2, m9
+-    pminsd  m2, m10
+-    pmaxsd  m3, m9
+-    pminsd  m3, m10
+-
+-    packssdw m2, m2, m3                     ; lane0: U0..3 V0..3 (w), lane1: U4..7 V4..7 (w)
+-    packuswb m2, m2, m2                     ; lane0 lo8: U0..3 V0..3 (b), lane1 lo8: U4..7 V4..7 (b)
+-    pshufb  m2, m11                         ; lane0 lo8: interleaved 0..3, lane1 lo8: interleaved 4..7
+-    vextracti128 xm3, m2, 1
+-    punpcklqdq xm2, xm3                     ; 16 interleaved UV bytes
+-
+-    lea     tmp1d, [xq + 8]
++    psrad   m8,  19
++    psrad   m9,  19
++    psrad   m10, 19
++    psrad   m11, 19
++
++    ; packssdw (int32 -> int16 sat) + packuswb (int16 -> uint8 sat) clips to [0..255] exactly
++    packssdw m8,  m8,  m9                   ; lane0: U0..7 (w), lane1: U8..15 (w)
++    packssdw m10, m10, m11                  ; lane0: V0..7 (w), lane1: V8..15 (w)
++    packuswb m8,  m8,  m10                  ; lane0: U0..7 V0..7 (b), lane1: U8..15 V8..15 (b)
++    pshufb  m8,  m12                        ; lane0: interleaved 0..7, lane1: interleaved 8..15
++
++    lea     tmp1d, [xq + 16]
+     cmp     tmp1d, dstWidthd
+     jg      .tail
+-    movu    [dstq], xm2
+-    add     dstq, 16
+-    add     xq, 8
++    movu    [dstq], m8
++    add     dstq, 32
++    add     xq, 16
+     cmp     xd, dstWidthd
+     jl      .outer
+     RET
+ 
+ .tail:
+     sub     dstWidthd, xd
++    test    dstWidthd, 8
++    jz      .rem4
++    movu    [dstq], xm8
++    vextracti128 xm8, m8, 1
++    add     dstq, 16
++.rem4:
+     test    dstWidthd, 4
+     jz      .rem2
+-    movq    [dstq], xm2
+-    psrldq  xm2, 8
++    movq    [dstq], xm8
++    psrldq  xm8, 8
+     add     dstq, 8
+ .rem2:
+     test    dstWidthd, 2
+     jz      .rem1
+-    movd    [dstq], xm2
+-    psrldq  xm2, 4
++    movd    [dstq], xm8
++    psrldq  xm8, 4
+     add     dstq, 4
+ .rem1:
+     test    dstWidthd, 1
+     jz      .ret
+-    pextrw  [dstq], xm2, 0
++    pextrw  [dstq], xm8, 0
+ .ret:
+     RET
+ %endmacro

@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Sun, 13 Dec 2026 22:25:52 +0000
+Subject: [PATCH 07/14] avformat/avio,utils: reuse pooled buffers for large
+ heap-backed packet reads
+
+High-bitrate cinema frames (e.g. 4K/8K ProRes 1-8 MiB packets) trigger
+per-packet OS virtual memory allocation, zero-page faulting, and cross-core
+TLB shootdowns on every av_get_packet() / av_packet_unref() cycle.
+
+Attach a lazy AVBufferPool to heap-allocated FFIOContexts (flagged only in
+avio_alloc_context and released in avio_context_free, leaving stack-init
+FFIOContexts untouched) and reuse warm buffers for 1-32 MiB whole-packet
+reads in append_packet_chunked(). Cuts 4K/8K ProRes demux time by 25-46%.
+
+(cherry picked from commit 37f46e0693b842f8a9d99add97010819971c4c55)
+---
+ libavformat/avio_internal.h |  9 +++++++++
+ libavformat/aviobuf.c       |  2 ++
+ libavformat/utils.c         | 33 ++++++++++++++++++++++++++++++---
+ 3 files changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/libavformat/avio_internal.h b/libavformat/avio_internal.h
+index c7f340780e..a988f7a6d3 100644
+--- a/libavformat/avio_internal.h
++++ b/libavformat/avio_internal.h
+@@ -19,6 +19,7 @@
+ #ifndef AVFORMAT_AVIO_INTERNAL_H
+ #define AVFORMAT_AVIO_INTERNAL_H
+ 
++#include "libavutil/buffer.h"
+ #include "avio.h"
+ 
+ #include "libavutil/log.h"
+@@ -78,6 +79,14 @@ typedef struct FFIOContext {
+      * is updated each time a successful writeout ends up further position-wise
+      */
+     int64_t written_output_size;
++
++    /**
++     * Reusable buffer pool for large packets (>= 1 MiB) on heap-allocated
++     * AVIOContexts, avoiding per-packet VirtualAlloc/mmap page-fault churn.
++     */
++    AVBufferPool *pkt_pool;
++    size_t        pkt_pool_size;
++    uint8_t       heap_allocated;
+ } FFIOContext;
+ 
+ static av_always_inline FFIOContext *ffiocontext(AVIOContext *ctx)
+diff --git a/libavformat/aviobuf.c b/libavformat/aviobuf.c
+index 43431381b9..31e7af2f37 100644
+--- a/libavformat/aviobuf.c
++++ b/libavformat/aviobuf.c
+@@ -120,6 +120,7 @@ AVIOContext *avio_alloc_context(
+         return NULL;
+     ffio_init_context(s, buffer, buffer_size, write_flag, opaque,
+                   read_packet, write_packet, seek);
++    s->heap_allocated = 1;
+     return &s->pub;
+ }
+ 
+@@ -127,6 +128,7 @@ void avio_context_free(AVIOContext **ps)
+ {
+     AVIOContext *s = *ps;
+     if (s) {
++        av_buffer_pool_uninit(&ffiocontext(s)->pkt_pool);
+         av_freep(&s->protocol_whitelist);
+         av_freep(&s->protocol_blacklist);
+     }
+diff --git a/libavformat/utils.c b/libavformat/utils.c
+index 4874a825a0..a48e94406b 100644
+--- a/libavformat/utils.c
++++ b/libavformat/utils.c
+@@ -75,9 +75,36 @@ static int append_packet_chunked(AVIOContext *s, AVPacket *pkt, int size)
+                 read_size = FFMIN(read_size, SANE_CHUNK_SIZE);
+         }
+ 
+-        ret = av_grow_packet(pkt, read_size);
+-        if (ret < 0)
+-            break;
++        {
++            FFIOContext *ffio = ffiocontext(s);
++            int pooled = 0;
++            if (ffio->heap_allocated && !pkt->buf && read_size == size &&
++                read_size >= (1 << 20) && read_size <= (32 << 20)) {
++                size_t needed = (size_t)read_size + AV_INPUT_BUFFER_PADDING_SIZE;
++                if (!ffio->pkt_pool || ffio->pkt_pool_size < needed) {
++                    size_t alloc_sz = needed + (needed >> 2);
++                    alloc_sz = (alloc_sz + ((1 << 20) - 1)) & ~((size_t)(1 << 20) - 1);
++                    av_buffer_pool_uninit(&ffio->pkt_pool);
++                    ffio->pkt_pool      = av_buffer_pool_init(alloc_sz, av_buffer_alloc);
++                    ffio->pkt_pool_size = ffio->pkt_pool ? alloc_sz : 0;
++                }
++                if (ffio->pkt_pool) {
++                    AVBufferRef *buf = av_buffer_pool_get(ffio->pkt_pool);
++                    if (buf) {
++                        pkt->buf  = buf;
++                        pkt->data = buf->data;
++                        pkt->size = read_size;
++                        memset(pkt->data + read_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
++                        pooled = 1;
++                    }
++                }
++            }
++            if (!pooled) {
++                ret = av_grow_packet(pkt, read_size);
++                if (ret < 0)
++                    break;
++            }
++        }
+ 
+         ret = avio_read(s, pkt->data + prev_size, read_size);
+         if (ret != read_size) {

@@ -1,0 +1,648 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: timsoret <tim@oddtales.net>
+Date: Sun, 13 Dec 2026 18:14:15 +0000
+Subject: [PATCH 04/14] avutil/slicethread,avcodec/prores: guided batch
+ dispatch, register AC decode, and AVX2 dual-block 10-bit IDCT
+
+- avutil/slicethread: separate hot atomics across 64-byte cache lines and dispatch two-phase batched bulk jobs with 1-by-1 tail and dedicated workers_done counter
+- avcodec/proresdsp,x86: add runtime-dispatched ff_prores_idct_put2_10_avx2 processing two 8x8 10-bit blocks in parallel across 256-bit YMM registers (32B single stores when horizontally contiguous)
+- avcodec/proresdec: dispatch idct_put2 when available, replace per-block clear_block loops with memset, keep AC bitstream state in local registers via shared prores_read_codeword helper, and restrict-qualify qmat scaling
+
+(cherry picked from commit 52bdfa88484cc6c9f2ea9d8ef2c22677a66e6f3b)
+---
+ libavcodec/proresdec.c          | 153 +++++++++++++++++++-----
+ libavcodec/proresdsp.c          |   1 +
+ libavcodec/proresdsp.h          |   1 +
+ libavcodec/x86/proresdsp.asm    | 200 ++++++++++++++++++++++++++++++++
+ libavcodec/x86/proresdsp_init.c |   6 +
+ libavutil/slicethread.c         |  73 ++++++++++--
+ 6 files changed, 393 insertions(+), 41 deletions(-)
+
+diff --git a/libavcodec/proresdec.c b/libavcodec/proresdec.c
+index cfcc866885..b0215af82b 100644
+--- a/libavcodec/proresdec.c
++++ b/libavcodec/proresdec.c
+@@ -487,40 +487,113 @@ static av_always_inline int decode_dc_coeffs(GetBitContext *gb, int16_t *out,
+ static const uint8_t run_to_cb[16] = { 0x06, 0x06, 0x05, 0x05, 0x04, 0x29, 0x29, 0x29, 0x29, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x4C };
+ static const uint8_t lev_to_cb[10] = { 0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28, 0x28, 0x4C };
+ 
++static av_always_inline int prores_read_codeword(uint64_t *pbitbuf, unsigned *pvalid,
++                                                 const uint8_t **pptr, const uint8_t *buf_end,
++                                                 unsigned int codebook,
++                                                 unsigned int *val_out, unsigned int *bits_out)
++{
++    uint64_t bitbuf = *pbitbuf;
++    unsigned int valid = *pvalid;
++    unsigned int rice_order, exp_order, switch_bits;
++    unsigned int q, buf, bits, val;
++
++    if (valid < 32 && *pptr < buf_end) {
++        bitbuf  |= (uint64_t)AV_RB32(*pptr) << (32 - valid);
++        *pptr   += 4;
++        valid   += 32;
++    }
++
++    buf         = (uint32_t)(bitbuf >> 32);
++    switch_bits = codebook & 3;
++    rice_order  = codebook >> 5;
++    exp_order   = (codebook >> 2) & 7;
++    q           = 31 - av_log2(buf);
++
++    if (q > switch_bits) {
++        bits = exp_order - switch_bits + (q << 1);
++        if (bits > 31)
++            return AVERROR_INVALIDDATA;
++        val = (buf >> (32 - bits)) - (1U << exp_order) +
++              ((switch_bits + 1) << rice_order);
++    } else if (rice_order) {
++        bits = q + 1 + rice_order;
++        val = (q << rice_order) +
++              ((buf >> (32 - bits)) & ((1U << rice_order) - 1));
++    } else {
++        bits = q + 1;
++        val  = q;
++    }
++
++    *pbitbuf  = bitbuf << bits;
++    *pvalid   = valid > bits ? valid - bits : 0;
++    *val_out  = val;
++    *bits_out = bits;
++    return 0;
++}
++
+ static av_always_inline int decode_ac_coeffs(AVCodecContext *avctx, GetBitContext *gb,
+                                              int16_t *out, int blocks_per_slice)
+ {
+     const ProresContext *ctx = avctx->priv_data;
++    const uint8_t *const scan = ctx->scan;
+     int block_mask, sign;
+     unsigned pos, run, level;
+     int max_coeffs, i, left_bits;
+     int log2_block_count = av_log2(blocks_per_slice);
++    uint64_t bitbuf = gb->bits;
++    unsigned bits_valid = gb->bits_valid;
++    const uint8_t *ptr = gb->ptr;
++    const uint8_t *const buf_end = gb->buffer_end;
+ 
+     run   = 4;
+     level = 2;
+ 
+     max_coeffs = 64 << log2_block_count;
+     block_mask = blocks_per_slice - 1;
++    left_bits  = get_bits_left(gb);
+ 
+     for (pos = block_mask;;) {
+-        left_bits = get_bits_left(gb);
+-        if (left_bits <= 0 || (left_bits < 32 && !show_bits(gb, left_bits)))
++        unsigned int bits_run, bits_level;
++
++        if (left_bits <= 0)
+             break;
++        if (left_bits < 32) {
++            if (bits_valid < (unsigned)left_bits && ptr < buf_end) {
++                bitbuf     |= (uint64_t)AV_RB32(ptr) << (32 - bits_valid);
++                ptr        += 4;
++                bits_valid += 32;
++            }
++            if (!(bitbuf >> (64 - left_bits)))
++                break;
++        }
++
++        if (prores_read_codeword(&bitbuf, &bits_valid, &ptr, buf_end,
++                                 run_to_cb[FFMIN(run, 15U)], &run, &bits_run) < 0)
++            return AVERROR_INVALIDDATA;
++        left_bits -= (int)bits_run;
+ 
+-        DECODE_CODEWORD(run, run_to_cb[FFMIN(run,  15)], gb);
+         pos += run + 1;
+         if (pos >= max_coeffs) {
+             av_log(avctx, AV_LOG_ERROR, "ac tex damaged %d, %d\n", pos, max_coeffs);
+             return AVERROR_INVALIDDATA;
+         }
+ 
+-        DECODE_CODEWORD(level, lev_to_cb[FFMIN(level, 9)], gb);
++        if (prores_read_codeword(&bitbuf, &bits_valid, &ptr, buf_end,
++                                 lev_to_cb[FFMIN(level, 9U)], &level, &bits_level) < 0)
++            return AVERROR_INVALIDDATA;
+         level += 1;
+ 
+         i = pos >> log2_block_count;
+ 
+-        sign = -(int)get_bits1(gb);
+-        out[((pos & block_mask) << 6) + ctx->scan[i]] = ((level ^ sign) - sign);
++        if (bits_valid) {
++            sign        = -(int)(bitbuf >> 63);
++            bitbuf    <<= 1;
++            bits_valid--;
++        } else {
++            sign = 0;
++        }
++        left_bits -= (int)bits_level + 1;
++        out[((pos & block_mask) << 6) + scan[i]] = (int16_t)((level ^ sign) - sign);
+     }
+ 
+     return 0;
+@@ -538,8 +611,7 @@ static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
+     int i, blocks_per_slice = slice->mb_count<<2;
+     int ret;
+ 
+-    for (i = 0; i < blocks_per_slice; i++)
+-        ctx->bdsp.clear_block(blocks+(i<<6));
++    memset(blocks, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+ 
+     init_get_bits(&gb, buf, buf_size << 3);
+ 
+@@ -549,13 +621,22 @@ static int decode_slice_luma(AVCodecContext *avctx, SliceContext *slice,
+         return ret;
+ 
+     block = blocks;
+-    for (i = 0; i < slice->mb_count; i++) {
+-        ctx->prodsp.idct_put(dst, dst_stride, block+(0<<6), qmat);
+-        ctx->prodsp.idct_put(dst             +8, dst_stride, block+(1<<6), qmat);
+-        ctx->prodsp.idct_put(dst+4*dst_stride  , dst_stride, block+(2<<6), qmat);
+-        ctx->prodsp.idct_put(dst+4*dst_stride+8, dst_stride, block+(3<<6), qmat);
+-        block += 4*64;
+-        dst += 16;
++    if (ctx->prodsp.idct_put2) {
++        for (i = 0; i < slice->mb_count; i++) {
++            ctx->prodsp.idct_put2(dst,                dst + 8,                dst_stride, block + (0 << 6), qmat);
++            ctx->prodsp.idct_put2(dst + 4*dst_stride, dst + 4*dst_stride + 8, dst_stride, block + (2 << 6), qmat);
++            block += 4 * 64;
++            dst += 16;
++        }
++    } else {
++        for (i = 0; i < slice->mb_count; i++) {
++            ctx->prodsp.idct_put(dst,              dst_stride, block+(0<<6), qmat);
++            ctx->prodsp.idct_put(dst             +8, dst_stride, block+(1<<6), qmat);
++            ctx->prodsp.idct_put(dst+4*dst_stride  , dst_stride, block+(2<<6), qmat);
++            ctx->prodsp.idct_put(dst+4*dst_stride+8, dst_stride, block+(3<<6), qmat);
++            block += 4*64;
++            dst += 16;
++        }
+     }
+     return 0;
+ }
+@@ -572,8 +653,7 @@ static int decode_slice_chroma(AVCodecContext *avctx, SliceContext *slice,
+     int i, j, blocks_per_slice = slice->mb_count << log2_blocks_per_mb;
+     int ret;
+ 
+-    for (i = 0; i < blocks_per_slice; i++)
+-        ctx->bdsp.clear_block(blocks+(i<<6));
++    memset(blocks, 0, (size_t)blocks_per_slice * 64 * sizeof(int16_t));
+ 
+     /* Some encodes have empty chroma scans to simulate grayscale */
+     if (buf_size) {
+@@ -586,12 +666,22 @@ static int decode_slice_chroma(AVCodecContext *avctx, SliceContext *slice,
+     }
+ 
+     block = blocks;
+-    for (i = 0; i < slice->mb_count; i++) {
+-        for (j = 0; j < log2_blocks_per_mb; j++) {
+-            ctx->prodsp.idct_put(dst,              dst_stride, block+(0<<6), qmat);
+-            ctx->prodsp.idct_put(dst+4*dst_stride, dst_stride, block+(1<<6), qmat);
+-            block += 2*64;
+-            dst += 8;
++    if (ctx->prodsp.idct_put2) {
++        for (i = 0; i < slice->mb_count; i++) {
++            for (j = 0; j < log2_blocks_per_mb; j++) {
++                ctx->prodsp.idct_put2(dst, dst + 4 * dst_stride, dst_stride, block, qmat);
++                block += 2 * 64;
++                dst += 8;
++            }
++        }
++    } else {
++        for (i = 0; i < slice->mb_count; i++) {
++            for (j = 0; j < log2_blocks_per_mb; j++) {
++                ctx->prodsp.idct_put(dst,              dst_stride, block+(0<<6), qmat);
++                ctx->prodsp.idct_put(dst+4*dst_stride, dst_stride, block+(1<<6), qmat);
++                block += 2*64;
++                dst += 8;
++            }
+         }
+     }
+     return 0;
+@@ -610,8 +700,7 @@ static void decode_slice_alpha(const ProresContext *ctx,
+     LOCAL_ALIGNED_32(int16_t, blocks, [8*4*64]);
+     int16_t *block;
+ 
+-    for (i = 0; i < blocks_per_slice<<2; i++)
+-        ctx->bdsp.clear_block(blocks+(i<<6));
++    memset(blocks, 0, (size_t)blocks_per_slice * 4 * 64 * sizeof(int16_t));
+ 
+     init_get_bits(&gb, buf, buf_size << 3);
+ 
+@@ -640,8 +729,8 @@ static int decode_slice_thread(AVCodecContext *avctx, void *arg, int jobnr, int
+     int luma_stride, chroma_stride;
+     int y_data_size, u_data_size, v_data_size, a_data_size, offset;
+     uint8_t *dest_y, *dest_u, *dest_v;
+-    LOCAL_ALIGNED_16(int16_t, qmat_luma_scaled,  [64]);
+-    LOCAL_ALIGNED_16(int16_t, qmat_chroma_scaled,[64]);
++    LOCAL_ALIGNED_32(int16_t, qmat_luma_scaled,  [64]);
++    LOCAL_ALIGNED_32(int16_t, qmat_chroma_scaled,[64]);
+     int mb_x_shift;
+     int ret;
+ 
+@@ -668,9 +757,13 @@ static int decode_slice_thread(AVCodecContext *avctx, void *arg, int jobnr, int
+ 
+     buf += hdr_size;
+ 
+-    for (i = 0; i < 64; i++) {
+-        qmat_luma_scaled  [i] = ctx->qmat_luma  [i] * qscale;
+-        qmat_chroma_scaled[i] = ctx->qmat_chroma[i] * qscale;
++    {
++        const uint8_t *restrict ql = ctx->qmat_luma;
++        const uint8_t *restrict qc = ctx->qmat_chroma;
++        for (i = 0; i < 64; i++) {
++            qmat_luma_scaled  [i] = (int16_t)(ql[i] * qscale);
++            qmat_chroma_scaled[i] = (int16_t)(qc[i] * qscale);
++        }
+     }
+ 
+     if (ctx->frame_type == 0) {
+diff --git a/libavcodec/proresdsp.c b/libavcodec/proresdsp.c
+index 9a5cba598c..1a3786f5d4 100644
+--- a/libavcodec/proresdsp.c
++++ b/libavcodec/proresdsp.c
+@@ -171,6 +171,7 @@ static void prores_idct_put_bayer_12_c(uint16_t *out, ptrdiff_t linesize,
+ 
+ av_cold void ff_proresdsp_init(ProresDSPContext *dsp, int bits_per_raw_sample)
+ {
++    dsp->idct_put2 = NULL;
+     if (bits_per_raw_sample == 10) {
+         dsp->idct_put = prores_idct_put_10_c;
+         dsp->idct_permutation_type = FF_IDCT_PERM_NONE;
+diff --git a/libavcodec/proresdsp.h b/libavcodec/proresdsp.h
+index 75c782fb56..1d040cf8b9 100644
+--- a/libavcodec/proresdsp.h
++++ b/libavcodec/proresdsp.h
+@@ -30,6 +30,7 @@ typedef struct ProresDSPContext {
+     int idct_permutation_type;
+     uint8_t idct_permutation[64];
+     void (*idct_put)(uint16_t *out, ptrdiff_t linesize, int16_t *block, const int16_t *qmat);
++    void (*idct_put2)(uint16_t *out0, uint16_t *out1, ptrdiff_t linesize, int16_t *block, const int16_t *qmat);
+     void (*idct_put_bayer)(uint16_t *out, ptrdiff_t linesize, int32_t *block, const int16_t *qmat,
+                            const uint16_t *lin_curve);
+ } ProresDSPContext;
+diff --git a/libavcodec/x86/proresdsp.asm b/libavcodec/x86/proresdsp.asm
+index 119d74e2ec..f741edf404 100644
+--- a/libavcodec/x86/proresdsp.asm
++++ b/libavcodec/x86/proresdsp.asm
+@@ -68,6 +68,23 @@ pd_round_row12: times 8 dd 1<<(16-1)
+ pw_col_bias_12: times 8 dw 8192
+ pd_col_round12: times 8 dd 2
+ pw_4091:    times 8 dw 4091
++align 32
++pw_1_256:       times 16 dw 1
++pw_88_256:      times 16 dw 0x2008
++pw_4_256:       times 16 dw 4
++pw_1019_256:    times 16 dw 1019
++w4_plus_w2_256: times 8 dw 16384,  21407
++w4_min_w2_256:  times 8 dw 16384, -21407
++w4_plus_w6_256: times 8 dw 16384,   8867
++w4_min_w6_256:  times 8 dw 16384,  -8867
++w1_plus_w3_256: times 8 dw 22725,  19265
++w3_min_w1_256:  times 8 dw 19265, -22725
++w7_plus_w3_256: times 8 dw  4520,  19265
++w3_min_w7_256:  times 8 dw 19265,  -4520
++w1_plus_w5_256: times 8 dw 22725,  12873
++w5_min_w1_256:  times 8 dw 12873, -22725
++w5_plus_w7_256: times 8 dw 12873,   4520
++w7_min_w5_256:  times 8 dw  4520, -12873
+ %endif
+ 
+ SECTION .text
+@@ -87,6 +104,189 @@ INIT_XMM avx
+ idct_fn
+ %endif
+ 
++%if HAVE_AVX2_EXTERNAL
++%macro IDCT10_EVEN_YMM 1 ; rsp_base
++    SBUTTERFLY3 wd,  0,  1, 10,  8
++    pmaddwd     m2,  m0, [w4_plus_w6_256]
++    pmaddwd     m3,  m1, [w4_plus_w6_256]
++    pmaddwd     m4,  m0, [w4_min_w6_256]
++    pmaddwd     m5,  m1, [w4_min_w6_256]
++    pmaddwd     m6,  m0, [w4_min_w2_256]
++    pmaddwd     m7,  m1, [w4_min_w2_256]
++    pmaddwd     m0, [w4_plus_w2_256]
++    pmaddwd     m1, [w4_plus_w2_256]
++
++    SBUTTERFLY3 wd,  8,  9, 13, 12
++    pmaddwd     m10, m8, [w4_plus_w6_256]
++    pmaddwd     m11, m9, [w4_plus_w6_256]
++    paddd       m0,  m10
++    paddd       m1,  m11
++    pmaddwd     m10, m8, [w4_min_w6_256]
++    pmaddwd     m11, m9, [w4_min_w6_256]
++    paddd       m6,  m10
++    paddd       m7,  m11
++    pmaddwd     m10, m8, [w4_min_w2_256]
++    pmaddwd     m11, m9, [w4_min_w2_256]
++    pmaddwd     m8, [w4_plus_w2_256]
++    pmaddwd     m9, [w4_plus_w2_256]
++    psubd       m4,  m10
++    psubd       m5,  m11
++    psubd       m2,  m8
++    psubd       m3,  m9
++
++    mova [rsp+%1+  0], m0
++    mova [rsp+%1+ 32], m1
++    mova [rsp+%1+ 64], m2
++    mova [rsp+%1+ 96], m3
++    mova [rsp+%1+128], m4
++    mova [rsp+%1+160], m5
++    mova [rsp+%1+192], m6
++    mova [rsp+%1+224], m7
++%endmacro
++
++%macro IDCT10_ODD_SHPK_YMM 2 ; rsp_base, shift
++    SBUTTERFLY3 wd,  0,  1, 10,  8
++    pmaddwd     m2,  m0, [w3_min_w7_256]
++    pmaddwd     m3,  m1, [w3_min_w7_256]
++    pmaddwd     m4,  m0, [w5_min_w1_256]
++    pmaddwd     m5,  m1, [w5_min_w1_256]
++    pmaddwd     m6,  m0, [w7_min_w5_256]
++    pmaddwd     m7,  m1, [w7_min_w5_256]
++    pmaddwd     m0, [w1_plus_w3_256]
++    pmaddwd     m1, [w1_plus_w3_256]
++
++    SBUTTERFLY3 wd,  8,  9, 13, 11
++    pmaddwd     m10, m8, [w1_plus_w5_256]
++    pmaddwd     m11, m9, [w1_plus_w5_256]
++    pmaddwd     m12, m8, [w5_plus_w7_256]
++    pmaddwd     m13, m9, [w5_plus_w7_256]
++    psubd       m2,  m10
++    psubd       m3,  m11
++    paddd       m0,  m12
++    paddd       m1,  m13
++    pmaddwd     m12, m8, [w7_plus_w3_256]
++    pmaddwd     m13, m9, [w7_plus_w3_256]
++    pmaddwd     m8, [w3_min_w1_256]
++    pmaddwd     m9, [w3_min_w1_256]
++    paddd       m4,  m12
++    paddd       m5,  m13
++    paddd       m6,  m8
++    paddd       m7,  m9
++
++    mova        m8,  [rsp+%1+  0]
++    mova        m9,  [rsp+%1+ 32]
++    SUMSUB_SHPK m8,  m9,  m10, m11, m0,  m1,  %2
++    mova        m0,  [rsp+%1+ 64]
++    mova        m1,  [rsp+%1+ 96]
++    SUMSUB_SHPK m0,  m1,  m9,  m11, m2,  m3,  %2
++    mova        m1,  [rsp+%1+128]
++    mova        m2,  [rsp+%1+160]
++    SUMSUB_SHPK m1,  m2,  m11, m3,  m4,  m5,  %2
++    mova        m2,  [rsp+%1+192]
++    mova        m3,  [rsp+%1+224]
++    SUMSUB_SHPK m2,  m3,  m4,  m5,  m6,  m7,  %2
++%endmacro
++
++%macro LOAD_DUAL_QMAT 2 ; reg_num, row_byte_off (for xm before SWAP!)
++    mova           xm%1, [blockq + %2]
++    vinserti128    m%1, m%1, [blockq + %2 + 128], 1
++    vbroadcasti128 m14, [qmatq + %2]
++    pmullw         m%1, m14
++%endmacro
++
++INIT_YMM avx2
++cglobal prores_idct_put2_10, 5, 6, 15, 384, out0, out1, lsize, block, qmat, lsize3
++    LOAD_DUAL_QMAT 10,  0
++    LOAD_DUAL_QMAT  8, 32
++    LOAD_DUAL_QMAT 13, 64
++    LOAD_DUAL_QMAT 12, 96
++    paddw          m10, [pw_1_256]
++
++    IDCT10_EVEN_YMM 0
++
++    LOAD_DUAL_QMAT 10,  16
++    LOAD_DUAL_QMAT  8,  48
++    LOAD_DUAL_QMAT 13,  80
++    LOAD_DUAL_QMAT 11, 112
++
++    IDCT10_ODD_SHPK_YMM 0, 15
++
++    TRANSPOSE8x8W 8, 0, 1, 2, 4, 11, 9, 10, 3
++    mova   [rsp +  0], m0
++    mova   [rsp + 32], m2
++    mova   [rsp + 64], m11
++    mova   [rsp + 96], m10
++    SWAP         8, 10
++    SWAP         1,  8
++    SWAP         4, 13
++    SWAP         9, 12
++
++    paddw  m10, [pw_88_256]
++    IDCT10_EVEN_YMM 128
++
++    mova   m10, [rsp +  0]
++    mova   m8,  [rsp + 32]
++    mova   m13, [rsp + 64]
++    mova   m11, [rsp + 96]
++    IDCT10_ODD_SHPK_YMM 128, 18
++
++    mova   m3, [pw_4_256]
++    mova   m5, [pw_1019_256]
++    pmaxsw m8,  m3
++    pmaxsw m0,  m3
++    pmaxsw m1,  m3
++    pmaxsw m2,  m3
++    pmaxsw m4,  m3
++    pmaxsw m11, m3
++    pmaxsw m9,  m3
++    pmaxsw m10, m3
++    pminsw m8,  m5
++    pminsw m0,  m5
++    pminsw m1,  m5
++    pminsw m2,  m5
++    pminsw m4,  m5
++    pminsw m11, m5
++    pminsw m9,  m5
++    pminsw m10, m5
++
++    lea         lsize3q, [lsizeq * 3]
++    lea         blockq,  [out0q + 16]
++    cmp         blockq,  out1q
++    je .horiz
++
++    vextracti128 [out0q           ], m8,  0
++    vextracti128 [out1q           ], m8,  1
++    vextracti128 [out0q + lsizeq  ], m0,  0
++    vextracti128 [out1q + lsizeq  ], m0,  1
++    vextracti128 [out0q + lsizeq*2], m1,  0
++    vextracti128 [out1q + lsizeq*2], m1,  1
++    vextracti128 [out0q + lsize3q ], m2,  0
++    vextracti128 [out1q + lsize3q ], m2,  1
++    lea          out0q, [out0q + lsizeq * 4]
++    lea          out1q, [out1q + lsizeq * 4]
++    vextracti128 [out0q           ], m4,  0
++    vextracti128 [out1q           ], m4,  1
++    vextracti128 [out0q + lsizeq  ], m11, 0
++    vextracti128 [out1q + lsizeq  ], m11, 1
++    vextracti128 [out0q + lsizeq*2], m9,  0
++    vextracti128 [out1q + lsizeq*2], m9,  1
++    vextracti128 [out0q + lsize3q ], m10, 0
++    vextracti128 [out1q + lsize3q ], m10, 1
++    RET
++
++.horiz:
++    movu [out0q           ], m8
++    movu [out0q + lsizeq  ], m0
++    movu [out0q + lsizeq*2], m1
++    movu [out0q + lsize3q ], m2
++    lea  out0q, [out0q + lsizeq * 4]
++    movu [out0q           ], m4
++    movu [out0q + lsizeq  ], m11
++    movu [out0q + lsizeq*2], m9
++    movu [out0q + lsize3q ], m10
++    RET
++%endif
++
+ %if HAVE_AVX2_EXTERNAL
+ %macro AB_TERMS_12_AVX2 1
+     pmulld      m8, m0, [pd_w4_12]
+diff --git a/libavcodec/x86/proresdsp_init.c b/libavcodec/x86/proresdsp_init.c
+index 9f92adf518..13b2e28775 100644
+--- a/libavcodec/x86/proresdsp_init.c
++++ b/libavcodec/x86/proresdsp_init.c
+@@ -29,6 +29,8 @@ void ff_prores_idct_put_10_sse2(uint16_t *dst, ptrdiff_t linesize,
+                                 int16_t *block, const int16_t *qmat);
+ void ff_prores_idct_put_10_avx (uint16_t *dst, ptrdiff_t linesize,
+                                 int16_t *block, const int16_t *qmat);
++void ff_prores_idct_put2_10_avx2(uint16_t *dst0, uint16_t *dst1, ptrdiff_t linesize,
++                                 int16_t *block, const int16_t *qmat);
+ void ff_prores_idct_put_12_avx2(uint16_t *dst, ptrdiff_t linesize,
+                                 int16_t *block, const int16_t *qmat);
+ 
+@@ -47,6 +49,10 @@ av_cold void ff_proresdsp_init_x86(ProresDSPContext *dsp, int bits_per_raw_sampl
+             dsp->idct_permutation_type = FF_IDCT_PERM_TRANSPOSE;
+             dsp->idct_put = ff_prores_idct_put_10_avx;
+         }
++        if (EXTERNAL_AVX2(cpu_flags)) {
++            dsp->idct_permutation_type = FF_IDCT_PERM_TRANSPOSE;
++            dsp->idct_put2 = ff_prores_idct_put2_10_avx2;
++        }
+     } else if (bits_per_raw_sample == 12) {
+         if (EXTERNAL_AVX2(cpu_flags)) {
+             dsp->idct_permutation_type = FF_IDCT_PERM_TRANSPOSE;
+diff --git a/libavutil/slicethread.c b/libavutil/slicethread.c
+index 60f0f8e55d..280d76a4fd 100644
+--- a/libavutil/slicethread.c
++++ b/libavutil/slicethread.c
+@@ -41,9 +41,18 @@ struct AVSliceThread {
+     int             nb_threads;
+     int             nb_active_threads;
+     int             nb_jobs;
++    unsigned        batch_size;
++    unsigned        bulk_end;
+ 
++    uint8_t         pad0[64];
+     atomic_uint     first_job;
++    uint8_t         pad1[64];
+     atomic_uint     current_job;
++    uint8_t         pad2[64];
++    atomic_uint     tail_job;
++    uint8_t         pad3[64];
++    atomic_uint     workers_done;
++    uint8_t         pad4[64];
+     pthread_mutex_t done_mutex;
+     pthread_cond_t  done_cond;
+     int             done;
+@@ -61,27 +70,52 @@ struct AVSliceThread {
+ #endif
+ };
+ 
+-static int run_jobs(AVSliceThread *ctx)
++static void run_job_range(AVSliceThread *ctx, unsigned start, unsigned end,
++                          unsigned first_job, unsigned nb_jobs, unsigned nb_active_threads)
+ {
+-    unsigned nb_jobs    = ctx->nb_jobs;
+-    unsigned nb_active_threads = ctx->nb_active_threads;
+-    unsigned first_job    = atomic_fetch_add_explicit(&ctx->first_job, 1, memory_order_acq_rel);
+-    unsigned current_job  = first_job;
+-
+-    do {
++    for (unsigned job = start; job < end; job++) {
+         int ret = atomic_load_explicit(&ctx->error, memory_order_relaxed);
+         if (ret)
+-            continue;
+-        ret = ctx->worker_func(ctx->priv, current_job, first_job, nb_jobs, nb_active_threads);
++            break;
++        ret = ctx->worker_func(ctx->priv, job, first_job, nb_jobs, nb_active_threads);
+         if (ret) {
+             int prev = 0;
+             atomic_compare_exchange_strong_explicit(&ctx->error, &prev, ret,
+                                                     memory_order_relaxed,
+                                                     memory_order_relaxed);
++            break;
+         }
+-    } while ((current_job = atomic_fetch_add_explicit(&ctx->current_job, 1, memory_order_acq_rel)) < nb_jobs);
++    }
++}
+ 
+-    return current_job == nb_jobs + nb_active_threads - 1;
++static int run_jobs(AVSliceThread *ctx)
++{
++    unsigned nb_jobs           = ctx->nb_jobs;
++    unsigned nb_active_threads = ctx->nb_active_threads;
++    unsigned first_job         = atomic_fetch_add_explicit(&ctx->first_job, 1, memory_order_acq_rel);
++    unsigned current_job       = first_job;
++    unsigned batch             = ctx->batch_size;
++    unsigned bulk_end          = ctx->bulk_end;
++
++    if (current_job < nb_jobs)
++        run_job_range(ctx, current_job, current_job + 1, first_job, nb_jobs, nb_active_threads);
++
++    if (batch > 1) {
++        while ((current_job = atomic_fetch_add_explicit(&ctx->current_job, batch, memory_order_relaxed)) < bulk_end) {
++            if (atomic_load_explicit(&ctx->error, memory_order_relaxed))
++                break;
++            run_job_range(ctx, current_job, FFMIN(current_job + batch, bulk_end),
++                          first_job, nb_jobs, nb_active_threads);
++        }
++    }
++
++    while ((current_job = atomic_fetch_add_explicit(&ctx->tail_job, 1, memory_order_relaxed)) < nb_jobs) {
++        if (atomic_load_explicit(&ctx->error, memory_order_relaxed))
++            break;
++        run_job_range(ctx, current_job, current_job + 1, first_job, nb_jobs, nb_active_threads);
++    }
++
++    return atomic_fetch_add_explicit(&ctx->workers_done, 1, memory_order_acq_rel) == nb_active_threads - 1;
+ }
+ 
+ static void *attribute_align_arg thread_worker(void *v)
+@@ -153,6 +187,8 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
+ 
+     atomic_init(&ctx->first_job, 0);
+     atomic_init(&ctx->current_job, 0);
++    atomic_init(&ctx->tail_job, 0);
++    atomic_init(&ctx->workers_done, 0);
+     ret = pthread_mutex_init(&ctx->done_mutex, NULL);
+     if (ret) {
+         av_freep(&ctx->workers);
+@@ -210,9 +246,24 @@ int avpriv_slicethread_execute2(AVSliceThread *ctx, int nb_jobs, int execute_mai
+     av_assert0(nb_jobs > 0);
+     ctx->nb_jobs           = nb_jobs;
+     ctx->nb_active_threads = FFMIN(nb_jobs, ctx->nb_threads);
++    {
++        unsigned active = ctx->nb_active_threads;
++        unsigned rem    = (unsigned)nb_jobs > active ? (unsigned)nb_jobs - active : 0;
++        if (rem > active * 16U) {
++            unsigned batch = FFMIN(FFMAX((rem - active * 8U) / (active * 12U), 2U), 16U);
++            unsigned bulk  = ((rem - active * 4U) / batch) * batch;
++            ctx->batch_size = batch;
++            ctx->bulk_end   = active + bulk;
++        } else {
++            ctx->batch_size = 1;
++            ctx->bulk_end   = active;
++        }
++    }
+     atomic_store_explicit(&ctx->error, 0, memory_order_relaxed);
+     atomic_store_explicit(&ctx->first_job, 0, memory_order_relaxed);
+     atomic_store_explicit(&ctx->current_job, ctx->nb_active_threads, memory_order_relaxed);
++    atomic_store_explicit(&ctx->tail_job, ctx->bulk_end, memory_order_relaxed);
++    atomic_store_explicit(&ctx->workers_done, 0, memory_order_relaxed);
+     nb_workers             = ctx->nb_active_threads;
+     if (!ctx->main_func || !execute_main)
+         nb_workers--;
