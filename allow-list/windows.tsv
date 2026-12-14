@@ -11,6 +11,7 @@ libmpv-2.dll	LGPL-2.1-or-later	built here from mpv with -Dgpl=false and every op
 libplacebo-360.dll	LGPL-2.1-or-later	built here from libplacebo
 libdav1d-7.dll	spdx:BSD-2-Clause	AV1 decoder for FFmpeg
 libzimg-2.dll	spdx:WTFPL	scaler for FFmpeg zscale and mpv
+libz-1.dll	spdx:Zlib	zlib, MSYS2 zlib 1.4 ships it beside zlib1.dll
 zlib1.dll	spdx:Zlib	zlib for FFmpeg, mpv and freetype
 liblcms2-2.dll	spdx:MIT AND GPL-3.0-or-later	colour management for mpv and libplacebo, liblcms2-2.dll is MIT, the GPL term covers the fast_float plugin, which is liblcms2_fast_float-2.dll and not bundled
 lua51.dll	spdx:MIT	LuaJIT for mpv, which the osc option the apps set needs
