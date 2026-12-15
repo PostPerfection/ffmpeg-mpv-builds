@@ -7,12 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-BUILT_COMPONENT_PATTERNS = {
-    "ffmpeg": re.compile(r"^(lib)?(av|sw)[a-z]+[-.]"),
-    "mpv": re.compile(r"^libmpv[-.]"),
-    "libplacebo": re.compile(r"^libplacebo[-.]"),
-    "libdisplay-info": re.compile(r"^libdisplay-info[-.]"),
-}
+FFMPEG_LIBRARY_PATTERN = re.compile(r"^(lib)?(av|sw)[a-z]+[-.]")
 MACOS_SYSTEM_PREFIXES = ("/usr/lib/", "/System/Library/")
 WINDOWS_API_SET_PREFIXES = ("api-ms-win-", "ext-ms-")
 LICENCE_FILE_PATTERN = re.compile(r"^(COPYING|LICEN[CS]E|COPYRIGHT|NOTICE)", re.IGNORECASE)
@@ -198,13 +193,6 @@ def dpkg_package(path):
     return "unknown"
 
 
-# debian has no licence field to compare, the reviewed row is the record
-def debian_package(origin, reviewed_licence):
-    package = dpkg_package(origin)
-    package_name = package.split()[0].split(":")[0]
-    return f"Ubuntu {package}", reviewed_licence, [Path("/usr/share/doc") / package_name / "copyright"]
-
-
 def brew_package(origin):
     parts = Path(origin).parts
     cellar_index = parts.index("Cellar")
@@ -230,13 +218,6 @@ def pacman_package(origin, package_prefix):
         if f"{msys_prefix}share/licenses/" in line and not line.endswith("/")
     ]
     return f"MSYS2 {package} {version}", fields["Licenses"], licence_files
-
-
-def built_component(name):
-    for component, pattern in BUILT_COMPONENT_PATTERNS.items():
-        if pattern.match(name):
-            return component
-    return None
 
 
 def check(arguments):
@@ -290,23 +271,24 @@ def check(arguments):
             continue
         allowed_licence = allow_list[row_key][0]
         if name in origins:
-            if platform == "linux":
-                package, package_licence, licence_files = debian_package(origins[name], allowed_licence)
-            elif platform == "macos":
+            if platform == "macos":
                 package, package_licence, licence_files = brew_package(origins[name])
             else:
                 package, package_licence, licence_files = pacman_package(origins[name], package_prefix)
             bundled_packages[name] = (package, package_licence, licence_files)
             if package_licence != allowed_licence:
                 failures.append(f"{name} comes from {package} licensed '{package_licence}', the allow list reviewed '{allowed_licence}'")
-        elif name in staged and built_component(name) is None:
+        elif name in staged and not FFMPEG_LIBRARY_PATTERN.match(name):
             failures.append(f"{name} is in the archive but is neither built here nor a recorded package")
 
     unused_rows = sorted(set(allow_list) - {allow_keys[name] for name in names if name in allow_keys})
 
     for name in sorted(names):
         where = "archive" if name in staged else "system"
-        source = bundled_packages[name][0] if name in bundled_packages else built_component(name) or system_libraries.get(name, "")
+        if name in bundled_packages:
+            source = bundled_packages[name][0]
+        else:
+            source = system_libraries.get(name, "ffmpeg")
         print(f"{name}\t{where}\t{allow_list.get(allow_keys.get(name), ('NOT ALLOWED',))[0]}\t{source}")
     for name in sorted(set(system_libraries) - names):
         print(f"{name}\t{system_libraries[name]} system library")
@@ -329,30 +311,26 @@ def licence_text(path):
 
 
 def write_third_party_licences(arguments, platform, stage, names, staged, allow_list, allow_keys, bundled_packages, system_libraries):
-    components = dict(component.split("=", 1) for component in arguments.component)
-    extra_licence_files = dict(item.split("=", 1) for item in arguments.licence_file)
-    sections = ["Third-party libraries in this archive", "=" * 37, ""]
-    for component, version in components.items():
-        libraries = sorted(name for name in names if name in staged and built_component(name) == component)
-        if not libraries:
-            continue
-        configure_line = (arguments.configure_lines / component).read_text(encoding="utf-8").strip()
-        licences = sorted({allow_list[allow_keys[name]][0] for name in libraries})
-        sections += [
-            f"{component} {version}",
-            f"  files: {' '.join(libraries)}",
-            f"  licence: {' '.join(licences)}",
-            f"  built here with: {configure_line}",
-            "",
-        ]
+    ffmpeg_libraries = sorted(name for name in names if name in staged and FFMPEG_LIBRARY_PATTERN.match(name))
+    configure_line = (arguments.configure_lines / "ffmpeg").read_text(encoding="utf-8").strip()
+    licences = sorted({allow_list[allow_keys[name]][0] for name in ffmpeg_libraries})
+    sections = [
+        "Third-party libraries in this archive",
+        "=" * 37,
+        "",
+        f"ffmpeg {arguments.ffmpeg_version}",
+        f"  files: {' '.join(ffmpeg_libraries)}",
+        f"  licence: {' '.join(licences)}",
+        f"  built here with: {configure_line}",
+        "",
+    ]
     for name, (package, package_licence, _) in sorted(bundled_packages.items()):
         sections += [name, f"  from: {package}", f"  licence: {package_licence}", "  built by the package's own recipe, copied with only its library search path changed", ""]
     if platform == "linux":
         sections += ["Loaded from the system, not shipped in this archive:"]
         sections += [f"  {name}  {system_libraries[name]}  {allow_list[allow_keys[name]][0]}" for name in sorted(system_libraries)]
         sections += [""]
-    licence_texts = [("GNU Lesser General Public License version 2.1 (FFmpeg, mpv, libplacebo)", arguments.lgpl_text)]
-    licence_texts += [(f"{name} licence", Path(path)) for name, path in extra_licence_files.items()]
+    licence_texts = [("GNU Lesser General Public License version 2.1 (FFmpeg)", arguments.lgpl_text)]
     for name, (package, _, licence_files) in sorted(bundled_packages.items()):
         licence_texts += [(f"{name} ({package}): {path.name}", path) for path in licence_files]
     for title, path in licence_texts:
@@ -376,8 +354,7 @@ def main():
     check_parser.add_argument("--lgpl-text", type=Path, required=True)
     check_parser.add_argument("--origins", type=Path)
     check_parser.add_argument("--package-prefix")
-    check_parser.add_argument("--component", action="append", default=[])
-    check_parser.add_argument("--licence-file", action="append", default=[])
+    check_parser.add_argument("--ffmpeg-version", required=True)
     arguments = parser.parse_args()
 
     if arguments.command == "check":

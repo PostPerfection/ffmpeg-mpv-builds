@@ -1,30 +1,16 @@
 #!/usr/bin/env bash
-# usage: build.sh [step...], steps: deps fetch libdisplay_info libplacebo ffmpeg_configure ffmpeg_build mpv_configure mpv_build stage licences smoke package sources, default runs deps to package
+# usage: build.sh [step...], steps: deps fetch ffmpeg_configure ffmpeg_build stage licences smoke package sources, default runs deps to package
 set -euo pipefail
 
 # FFmpeg release/9.1
 FFMPEG_COMMIT=6a99270c64693cc15df80e2fc8ce6b1628a954b5
 FFMPEG_VERSION=n9.1-36-g6a99270c64-deckard-p2.4
-MPV_TAG=v0.41.0
-MPV_COMMIT=41f6a645068483470267271e1d09966ca3b9f413
-LIBPLACEBO_TAG=v7.360.1
-LIBPLACEBO_COMMIT=cee9b076f2c63104ccfd497fa79c39a867293ec4
-LIBDISPLAY_INFO_TAG=0.3.0
-LIBDISPLAY_INFO_COMMIT=47a5590e9c4eb35d67651b8c05a55f1a48259329
-MESON_VERSION=1.10.2
 
 FFMPEG_URL=https://git.ffmpeg.org/ffmpeg.git
-MPV_URL=https://github.com/mpv-player/mpv.git
-LIBPLACEBO_URL=https://code.videolan.org/videolan/libplacebo.git
-LIBDISPLAY_INFO_URL=https://gitlab.freedesktop.org/emersion/libdisplay-info.git
-# demos/3rdparty/nuklear is only for the demos
-LIBPLACEBO_SUBMODULES=(3rdparty/glad 3rdparty/jinja 3rdparty/markupsafe 3rdparty/Vulkan-Headers 3rdparty/fast_float)
 
 FFMPEG_LICENSE_LINE='License: LGPL version 2.1 or later'
 FFMPEG_LIBRARIES=(avcodec avformat avutil avfilter avdevice swscale swresample)
 UBUNTU_RUNTIME_PACKAGES=ubuntu-24.04-runtime-packages.txt
-# stable soname, but fedora and others do not install it by default
-LINUX_COPIED_SYSTEM_LIBRARIES=(libluajit-5.1.so.2)
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 WORK="${WORK:-$ROOT/build}"
@@ -33,7 +19,6 @@ PREFIX="$WORK/prefix"
 CONFIGURE_LINES="$WORK/configure"
 BUNDLE_ORIGINS="$WORK/bundled-origins.tsv"
 DIST="$WORK/dist"
-VENV="$WORK/venv"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN)}"
 
 case "$(uname -s)" in
@@ -52,18 +37,6 @@ STAGE="$WORK/stage/$ARCHIVE_NAME"
 
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
-venv_bin() {
-    if [ -d "$VENV/Scripts" ]; then echo "$VENV/Scripts"; else echo "$VENV/bin"; fi
-}
-
-meson() {
-    "$(venv_bin)/meson" "$@"
-}
-
-python() {
-    "$(venv_bin)/python" "$@"
-}
-
 record_configure_line() {
     local name="$1"
     shift
@@ -77,43 +50,24 @@ deps() {
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
             apt-get install -y --no-install-recommends \
-                build-essential ca-certificates git nasm pkgconf ninja-build patchelf \
-                python3 python3-venv xz-utils file hwdata \
-                libdav1d-dev libzimg-dev libass-dev liblcms2-dev zlib1g-dev libluajit-5.1-dev \
-                libva-dev libdrm-dev libffmpeg-nvenc-dev libegl-dev \
-                libwayland-dev wayland-protocols libxkbcommon-dev \
-                libpulse-dev libpipewire-0.3-dev libasound2-dev
+                build-essential ca-certificates git nasm pkgconf patchelf \
+                python3 xz-utils \
+                libdav1d-dev libzimg-dev zlib1g-dev \
+                libva-dev libdrm-dev libffmpeg-nvenc-dev
             ;;
         macos)
-            brew install --quiet ninja pkgconf dav1d zimg libass little-cms2 luajit
+            brew install --quiet pkgconf dav1d zimg
             ;;
         windows)
             pacman -S --noconfirm --needed git make diffutils zip \
-                mingw-w64-ucrt-x86_64-{gcc,nasm,ninja,pkgconf,python,tools,binutils} \
-                mingw-w64-ucrt-x86_64-{dav1d,zimg,libass,lcms2,zlib,luajit,ffnvcodec-headers}
+                mingw-w64-ucrt-x86_64-{gcc,nasm,pkgconf,python,tools,binutils} \
+                mingw-w64-ucrt-x86_64-{dav1d,zimg,zlib,ffnvcodec-headers}
             ;;
     esac
-    [ -x "$(venv_bin)/meson" ] || {
-        python3 -m venv "$VENV"
-        python -m pip install --quiet "meson==$MESON_VERSION"
-    }
-    meson --version
 }
 
-clone_pinned() {
-    local url="$1" tag="$2" commit="$3" directory="$4"
-    if [ ! -d "$directory" ]; then
-        git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$tag" "$url" "$directory"
-    fi
-    local head
-    head="$(git -C "$directory" rev-parse HEAD)"
-    if [ "$head" != "$commit" ]; then
-        echo "build.sh: $directory is at $head, the pin for $tag is $commit" >&2
-        exit 1
-    fi
-}
-
-fetch_ffmpeg() {
+fetch() {
+    mkdir -p "$SOURCES"
     local directory="$SOURCES/ffmpeg"
     if [ ! -d "$directory" ]; then
         git init -q "$directory"
@@ -129,45 +83,6 @@ fetch_ffmpeg() {
         echo "build.sh: $directory is at $head, the pin is $FFMPEG_COMMIT" >&2
         exit 1
     fi
-}
-
-fetch() {
-    mkdir -p "$SOURCES"
-    fetch_ffmpeg
-    clone_pinned "$MPV_URL" "$MPV_TAG" "$MPV_COMMIT" "$SOURCES/mpv"
-    clone_pinned "$LIBPLACEBO_URL" "$LIBPLACEBO_TAG" "$LIBPLACEBO_COMMIT" "$SOURCES/libplacebo"
-    git -C "$SOURCES/libplacebo" submodule update --init --depth 1 "${LIBPLACEBO_SUBMODULES[@]}"
-    if [ "$PLATFORM" = linux ]; then
-        clone_pinned "$LIBDISPLAY_INFO_URL" "$LIBDISPLAY_INFO_TAG" "$LIBDISPLAY_INFO_COMMIT" "$SOURCES/libdisplay-info"
-    fi
-}
-
-meson_setup() {
-    local name="$1" source="$2"
-    shift 2
-    local arguments=(--prefix="$PREFIX" --libdir=lib --buildtype=release -Dauto_features=disabled "$@")
-    record_configure_line "$name" meson setup "${arguments[@]}"
-    rm -rf "$WORK/build-$name"
-    meson setup "$WORK/build-$name" "$source" "${arguments[@]}"
-}
-
-meson_build() {
-    meson compile -C "$WORK/build-$1" -j "$JOBS"
-    meson install -C "$WORK/build-$1" --strip
-}
-
-# mpv's drm support needs it, and its soname differs between distros
-libdisplay_info() {
-    [ "$PLATFORM" = linux ] || return 0
-    meson_setup libdisplay-info "$SOURCES/libdisplay-info"
-    meson_build libdisplay-info
-}
-
-libplacebo() {
-    meson_setup libplacebo "$SOURCES/libplacebo" \
-        -Dopengl=enabled -Dlcms=enabled -Ddovi=enabled \
-        -Ddemos=false -Dtests=false -Dbench=false -Dfuzz=false
-    meson_build libplacebo
 }
 
 ffmpeg_platform_flags() {
@@ -201,42 +116,6 @@ ffmpeg_build() {
     cd "$WORK/build-ffmpeg"
     make -j"$JOBS"
     make install
-}
-
-mpv_platform_flags() {
-    case "$PLATFORM" in
-        linux)
-            echo -Diconv=enabled -Degl=enabled -Ddrm=enabled -Dwayland=enabled \
-                -Dvaapi=enabled -Dvaapi-drm=enabled -Dvaapi-wayland=enabled \
-                -Dcuda-hwaccel=enabled -Dcuda-interop=enabled \
-                -Dalsa=enabled -Dpulse=enabled -Dpipewire=enabled
-            ;;
-        macos)
-            echo -Diconv=enabled -Dcocoa=enabled -Dswift-build=enabled -Dgl-cocoa=enabled \
-                -Dvideotoolbox-gl=enabled -Dcoreaudio=enabled
-            ;;
-        windows)
-            echo -Dwin32-threads=enabled -Dgl-win32=enabled -Dd3d-hwaccel=enabled \
-                -Dcuda-hwaccel=enabled -Dcuda-interop=enabled -Dwasapi=enabled
-            ;;
-    esac
-}
-
-# -Dgpl=false alone still links GPL libraries it finds, so every feature is
-# off unless listed here. lua is on because the apps set osc=no, which mpv
-# only knows with lua
-mpv_configure() {
-    # shellcheck disable=SC2046
-    meson_setup mpv "$SOURCES/mpv" \
-        -Dgpl=false -Dlibmpv=true -Dcplayer=false -Dtests=false -Dfuzzers=false \
-        -Dbuild-date=false -Dlua=luajit \
-        -Dgl=enabled -Dplain-gl=enabled -Dvector=enabled \
-        -Dlcms2=enabled -Dzimg=enabled -Dzlib=enabled \
-        $(mpv_platform_flags)
-}
-
-mpv_build() {
-    meson_build mpv
 }
 
 rewrite_pkgconfig() {
@@ -276,11 +155,10 @@ windows_import_libraries() {
     local lib_exe
     lib_exe="$(msvc_lib_exe)"
     cd "$STAGE/lib"
-    for dll in "$STAGE"/bin/av*.dll "$STAGE"/bin/sw*.dll "$STAGE"/bin/libmpv-*.dll; do
+    for dll in "$STAGE"/bin/av*.dll "$STAGE"/bin/sw*.dll; do
         local dll_name library
         dll_name="$(basename "$dll" .dll)"
         library="${dll_name%-*}"
-        library="${library#lib}"
         gendef - "$dll" > "$dll_name.def"
         # dash flags because msys rewrites /nologo into a path
         "$lib_exe" -nologo -def:"$dll_name.def" -machine:x64 -out:"$library.lib"
@@ -292,29 +170,23 @@ windows_import_libraries() {
 stage() {
     rm -rf "$STAGE"
     mkdir -p "$STAGE/lib/pkgconfig" "$STAGE/include"
-    for header_dir in "${FFMPEG_LIBRARIES[@]/#/lib}" mpv; do
+    for header_dir in "${FFMPEG_LIBRARIES[@]/#/lib}"; do
         cp -R "$PREFIX/include/$header_dir" "$STAGE/include/"
     done
-    for pc_name in "${FFMPEG_LIBRARIES[@]/#/lib}" mpv; do
+    for pc_name in "${FFMPEG_LIBRARIES[@]/#/lib}"; do
         cp "$PREFIX/lib/pkgconfig/$pc_name.pc" "$STAGE/lib/pkgconfig/"
         rewrite_pkgconfig "$STAGE/lib/pkgconfig/$pc_name.pc"
     done
     case "$PLATFORM" in
         linux)
-            for library in "${FFMPEG_LIBRARIES[@]}" mpv placebo display-info; do
+            for library in "${FFMPEG_LIBRARIES[@]}"; do
                 cp -P "$PREFIX/lib/lib$library.so"* "$STAGE/lib/"
-            done
-            : > "$BUNDLE_ORIGINS"
-            for soname in "${LINUX_COPIED_SYSTEM_LIBRARIES[@]}"; do
-                origin="$(readlink -f "$(ldconfig -p | awk -v name="$soname" '$1 == name {print $NF; exit}')")"
-                cp "$origin" "$STAGE/lib/$soname"
-                printf '%s\t%s\n' "$soname" "$origin" >> "$BUNDLE_ORIGINS"
             done
             find "$STAGE/lib" -maxdepth 1 -type f -name '*.so*' -exec patchelf --set-rpath '$ORIGIN' {} \;
             ubuntu_runtime_packages > "$STAGE/$UBUNTU_RUNTIME_PACKAGES"
             ;;
         macos)
-            for library in "${FFMPEG_LIBRARIES[@]}" mpv placebo; do
+            for library in "${FFMPEG_LIBRARIES[@]}"; do
                 cp -P "$PREFIX/lib/lib$library".*dylib "$STAGE/lib/"
             done
             python3 "$ROOT/closure.py" bundle --platform macos --stage "$STAGE" --origins "$BUNDLE_ORIGINS"
@@ -323,15 +195,11 @@ stage() {
             mkdir -p "$STAGE/bin"
             cp "$PREFIX"/bin/*.dll "$STAGE/bin/"
             cp "$PREFIX"/lib/*.dll.a "$STAGE/lib/"
-            python "$ROOT/closure.py" bundle --platform windows --stage "$STAGE" --origins "$BUNDLE_ORIGINS" \
+            python3 "$ROOT/closure.py" bundle --platform windows --stage "$STAGE" --origins "$BUNDLE_ORIGINS" \
                 --package-prefix "$(cygpath -m "$MINGW_PREFIX")"
             windows_import_libraries
             ;;
     esac
-}
-
-licence_python() {
-    if [ "$PLATFORM" = windows ]; then python "$@"; else python3 "$@"; fi
 }
 
 licences() {
@@ -340,17 +208,15 @@ licences() {
         --allow-list "$ROOT/allow-list/$PLATFORM.tsv"
         --configure-lines "$CONFIGURE_LINES"
         --lgpl-text "$SOURCES/ffmpeg/COPYING.LGPLv2.1"
-        --component "ffmpeg=$FFMPEG_VERSION" --component "mpv=$MPV_TAG"
-        --component "libplacebo=$LIBPLACEBO_TAG" --component "libdisplay-info=$LIBDISPLAY_INFO_TAG"
+        --ffmpeg-version "$FFMPEG_VERSION"
     )
-    arguments+=(--origins "$BUNDLE_ORIGINS")
-    [ "$PLATFORM" != linux ] || arguments+=(--licence-file "libdisplay-info=$SOURCES/libdisplay-info/LICENSE")
+    [ "$PLATFORM" = linux ] || arguments+=(--origins "$BUNDLE_ORIGINS")
     [ "$PLATFORM" != windows ] || arguments+=(--package-prefix "$(cygpath -m "$MINGW_PREFIX")")
-    licence_python "$ROOT/closure.py" check "${arguments[@]}"
+    python3 "$ROOT/closure.py" check "${arguments[@]}"
 }
 
 smoke() {
-    licence_python "$ROOT/smoke_test.py" "$STAGE" "$FFMPEG_VERSION" "$MPV_TAG"
+    python3 "$ROOT/smoke_test.py" "$STAGE" "$FFMPEG_VERSION"
 }
 
 package() {
@@ -380,9 +246,6 @@ sources() {
     rm -rf "$WORK/sources"
     mkdir -p "$WORK/sources" "$DIST"
     source_tarball "ffmpeg-$FFMPEG_VERSION" "$SOURCES/ffmpeg"
-    source_tarball "mpv-$MPV_TAG" "$SOURCES/mpv"
-    source_tarball "libplacebo-$LIBPLACEBO_TAG" "$SOURCES/libplacebo"
-    source_tarball "libdisplay-info-$LIBDISPLAY_INFO_TAG" "$SOURCES/libdisplay-info"
     git -c safe.directory="$ROOT" -C "$ROOT" ls-files -co --exclude-standard -z \
         | tar -C "$ROOT" --null -T - --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
             --transform 's|^|ffmpeg-mpv-builds/|' -cJf "$WORK/sources/ffmpeg-mpv-builds-recipe.tar.xz"
@@ -392,7 +255,7 @@ sources() {
 }
 
 steps=("$@")
-[ ${#steps[@]} -gt 0 ] || steps=(deps fetch libdisplay_info libplacebo ffmpeg_configure ffmpeg_build mpv_configure mpv_build stage licences smoke package)
+[ ${#steps[@]} -gt 0 ] || steps=(deps fetch ffmpeg_configure ffmpeg_build stage licences smoke package)
 for step in "${steps[@]}"; do
     "$step"
 done

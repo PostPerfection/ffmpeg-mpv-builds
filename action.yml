@@ -1,5 +1,5 @@
-name: Setup FFmpeg and libmpv
-description: Install the LGPL FFmpeg and libmpv from a ffmpeg-mpv-builds release where Rust builds find them. Exports PKG_CONFIG_PATH on Linux and macOS, MPV_LIB_DIR and FFMPEG_DIR on Windows.
+name: Setup FFmpeg
+description: Install the LGPL FFmpeg from a ffmpeg-mpv-builds release where Rust builds find them. Exports PKG_CONFIG_PATH on Linux and macOS, FFMPEG_DIR on Windows.
 
 inputs:
   release:
@@ -14,7 +14,7 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Install FFmpeg and libmpv
+    - name: Install FFmpeg
       id: install
       shell: bash
       env:
@@ -45,7 +45,7 @@ runs:
 
         case "$RUNNER_OS" in
           Linux)
-            # the archive carries FFmpeg, mpv and libplacebo, the rest of the closure comes from the system
+            # the archive carries FFmpeg, the rest of the closure comes from the system
             sudo_command=""
             [ "$(id -u)" = 0 ] || sudo_command=sudo
             $sudo_command apt-get update
@@ -60,8 +60,7 @@ runs:
             ;;
           Windows)
             dir="$(cygpath -m "$dir")"
-            # no pkg-config there: postkit's build.rs reads MPV_LIB_DIR, ffmpeg-sys-next reads FFMPEG_DIR
-            echo "MPV_LIB_DIR=$dir/lib" >> "$GITHUB_ENV"
+            # ffmpeg-sys-next reads FFMPEG_DIR, windows has no pkg-config
             echo "FFMPEG_DIR=$dir" >> "$GITHUB_ENV"
             cygpath -w "$dir/bin" >> "$GITHUB_PATH"
             ;;

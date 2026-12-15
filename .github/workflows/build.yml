@@ -57,7 +57,7 @@ jobs:
         run: ./build.sh fetch
 
       - name: Build
-        run: ./build.sh libdisplay_info libplacebo ffmpeg_configure ffmpeg_build mpv_configure mpv_build stage
+        run: ./build.sh ffmpeg_configure ffmpeg_build stage
 
       - name: Check licences of the link closure
         run: ./build.sh licences
@@ -99,5 +99,5 @@ jobs:
           sha256sum ffmpeg-mpv-* THIRD-PARTY-LICENSES-* > SHA256SUMS
           cat SHA256SUMS
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
-            --notes "LGPL FFmpeg and libmpv for Linux x86_64, macOS arm64 and Windows x86_64. Sources and recipe in ffmpeg-mpv-sources.tar." \
+            --notes "LGPL FFmpeg for Linux x86_64, macOS arm64 and Windows x86_64. Sources and recipe in ffmpeg-mpv-sources.tar." \
             ./*
